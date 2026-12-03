@@ -1,3 +1,21 @@
+// The order of these three lines decides whether the program links.
+//
+// whisper.cpp, llama.cpp and transcribe.cpp each bring their own copy of
+// ggml, as static libraries with the same symbol names. The linker takes a
+// symbol from the first library that has it, so one copy has to serve all
+// three engines, and only transcribe.cpp's can: it is the newest and has
+// functions the other two lack (`ggml_prec_set_acc`, the backend filter).
+// If another copy is picked first, transcribe.cpp's is pulled in next to it
+// for those functions and the link fails with hundreds of duplicate symbols.
+//
+// rustc puts crates on the linker line in the reverse of the order it first
+// meets them, and `extern crate` is met before any `use`. So: transcribe_cpp
+// last here means first there. It used to come out that way by accident,
+// until a module that mentions transcribe_cpp sorted ahead of the others.
+extern crate whisper_rs;
+extern crate llama_cpp_2;
+extern crate transcribe_cpp;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -23,6 +41,7 @@ use whisper_rs::{
 
 pub mod applog;
 pub mod auto;
+pub mod device;
 pub mod diarize;
 pub mod download;
 pub mod recorder;
@@ -192,6 +211,9 @@ pub struct Options {
     /// stops whisper hallucinating text for them; timestamps still refer
     /// to the original audio. None decodes everything.
     pub vad_model: Option<PathBuf>,
+    /// Where the speech model runs. [`device::Device::Auto`] by default:
+    /// a GPU when the build has a backend for one, else the CPU.
+    pub device: device::Device,
 }
 
 impl Default for Options {
@@ -208,6 +230,7 @@ impl Default for Options {
             known_speakers: Vec::new(),
             context: String::new(),
             vad_model: None,
+            device: device::Device::Auto,
         }
     }
 }
@@ -480,8 +503,40 @@ fn thread_count(opts: &Options) -> i32 {
     })
 }
 
-/// Decode with whisper.cpp; returns the segments it produced.
+/// Decode with whisper.cpp; returns the segments it produced. A GPU that
+/// [`device::Device::Auto`] picked and that then fails gives way to the CPU.
 fn run_whisper<F>(samples: &[f32], opts: &Options, progress: &Arc<F>) -> Result<Vec<RawSegment>>
+where
+    F: Fn(Progress) + Send + Sync + 'static,
+{
+    use device::Target;
+    let target = opts.device.resolve()?;
+    // whisper.cpp numbers the GPUs it sees from 0, like `device::gpus`. One
+    // that is asked for but will not start is passed over for the CPU
+    // inside whisper.cpp, without an error to act on here.
+    let (use_gpu, gpu_device) = match &target {
+        Target::Native => (true, 0),
+        Target::Cpu => (false, 0),
+        Target::Gpu { gpu, .. } => (true, gpu.index as i32),
+    };
+    match run_whisper_on(samples, opts, progress, use_gpu, gpu_device) {
+        Err(e) if target.falls_back() => {
+            if let Target::Gpu { gpu, .. } = &target {
+                device::fell_back(gpu, "the speech model", &format!("{e:#}"));
+            }
+            run_whisper_on(samples, opts, progress, false, 0)
+        }
+        result => result,
+    }
+}
+
+fn run_whisper_on<F>(
+    samples: &[f32],
+    opts: &Options,
+    progress: &Arc<F>,
+    use_gpu: bool,
+    gpu_device: i32,
+) -> Result<Vec<RawSegment>>
 where
     F: Fn(Progress) + Send + Sync + 'static,
 {
@@ -490,7 +545,8 @@ where
     whisper_rs::install_logging_hooks();
 
     let mut ctx_params = WhisperContextParameters::default();
-    ctx_params.use_gpu(true);
+    ctx_params.use_gpu(use_gpu);
+    ctx_params.gpu_device(gpu_device);
     let ctx = WhisperContext::new_with_params(&opts.model, ctx_params)
         .with_context(|| format!("failed to load model {}", opts.model.display()))?;
 
@@ -567,32 +623,154 @@ fn run_transcribe_cpp<F>(
 where
     F: Fn(Progress) + Send + Sync + 'static,
 {
-    use transcribe_cpp::Model;
-
     if opts.translate {
         bail!("translation needs a Whisper model; this one only transcribes");
     }
     if opts.beam_size.is_some_and(|n| n > 1) {
         bail!("beam search is a Whisper option; this model decodes greedily");
     }
-    static QUIET: std::sync::Once = std::sync::Once::new();
-    QUIET.call_once(transcribe_cpp::disable_logging);
+    device::quiet_transcribe_cpp();
 
+    let loaded = gguf_model(opts)?;
+    match run_transcribe_cpp_with(&loaded.model, samples, opts, progress) {
+        // The model went onto the GPU but could not be run there, which is
+        // where a device short of memory shows: the working buffers are
+        // only allocated for the first decode.
+        Err(e) if loaded.fallback.is_some() => {
+            let gpu = loaded.fallback.as_ref().expect("checked");
+            device::fell_back(gpu, "the speech model", &format!("{e:#}"));
+            let loaded = remember(opts, load_gguf_on_cpu(opts)?);
+            run_transcribe_cpp_with(&loaded.model, samples, opts, progress)
+        }
+        result => result,
+    }
+}
+
+/// A loaded transcribe.cpp model and where it ended up.
+#[derive(Clone)]
+struct Gguf {
+    model: transcribe_cpp::Model,
+    /// The GPU it is on, when [`device::Device::Auto`] put it there: a
+    /// failure to run it then moves it to the CPU.
+    fallback: Option<device::Gpu>,
+    /// GPU memory it took, by the device's own account before and after.
+    gpu_bytes: Option<u64>,
+}
+
+/// The model for `opts`: the one kept from the last call on this thread
+/// (see [`keep_models`]) if it is the same file on the same device, else
+/// freshly loaded.
+fn gguf_model(opts: &Options) -> Result<Gguf> {
+    let keep = KEEP_MODELS.load(std::sync::atomic::Ordering::Relaxed);
+    if keep
+        && let Some(hit) = CACHED_MODEL.with(|cache| {
+            cache
+                .borrow()
+                .as_ref()
+                .filter(|(path, device, _)| path == &opts.model && *device == opts.device)
+                .map(|(_, _, loaded)| loaded.clone())
+        })
+    {
+        return Ok(hit);
+    }
+    Ok(remember(opts, load_gguf(opts)?))
+}
+
+/// Keep `loaded` for the next call when models are kept at all.
+fn remember(opts: &Options, loaded: Gguf) -> Gguf {
     if KEEP_MODELS.load(std::sync::atomic::Ordering::Relaxed) {
-        return CACHED_MODEL.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.as_ref().is_none_or(|(path, _)| path != &opts.model) {
-                let model = Model::load(&opts.model)
-                    .with_context(|| format!("failed to load model {}", opts.model.display()))?;
-                *cache = Some((opts.model.clone(), model));
-            }
-            let (_, model) = cache.as_ref().expect("just loaded");
-            run_transcribe_cpp_with(model, samples, opts, progress)
+        CACHED_MODEL.with(|cache| {
+            *cache.borrow_mut() = Some((opts.model.clone(), opts.device, loaded.clone()));
         });
     }
-    let model = Model::load(&opts.model)
+    loaded
+}
+
+fn load_gguf(opts: &Options) -> Result<Gguf> {
+    use device::Target;
+    use transcribe_cpp::{Backend, Model, ModelOptions};
+    let failed = || format!("failed to load model {}", opts.model.display());
+    match opts.device.resolve()? {
+        Target::Native => Ok(Gguf {
+            model: Model::load(&opts.model).with_context(failed)?,
+            fallback: None,
+            gpu_bytes: None,
+        }),
+        Target::Cpu => load_gguf_on_cpu(opts),
+        Target::Gpu { gpu, required } => {
+            let backend = match gpu.handle.kind.as_str() {
+                "vulkan" => Backend::Vulkan,
+                "cuda" => Backend::Cuda,
+                "metal" => Backend::Metal,
+                "rocm" => Backend::Rocm,
+                _ => Backend::Auto,
+            };
+            let options = ModelOptions { backend, device: Some(gpu.handle.clone()) };
+            match Model::load_with(&opts.model, &options) {
+                Ok(model) => {
+                    // Re-read rather than trust the list: other processes
+                    // use the device too.
+                    let gpu_bytes = model
+                        .device()
+                        .ok()
+                        .filter(|d| gpu.memory_free > 0 && d.memory_free > 0)
+                        .map(|d| gpu.memory_free.saturating_sub(d.memory_free));
+                    Ok(Gguf { model, fallback: (!required).then_some(*gpu), gpu_bytes })
+                }
+                Err(e) if !required => {
+                    device::fell_back(&gpu, "the speech model", &e);
+                    load_gguf_on_cpu(opts)
+                }
+                Err(e) => Err(e).with_context(|| {
+                    format!("failed to load model {} on {gpu}", opts.model.display())
+                }),
+            }
+        }
+    }
+}
+
+fn load_gguf_on_cpu(opts: &Options) -> Result<Gguf> {
+    use transcribe_cpp::{Backend, Model, ModelOptions};
+    let options = ModelOptions { backend: Backend::Cpu, ..ModelOptions::default() };
+    let model = Model::load_with(&opts.model, &options)
         .with_context(|| format!("failed to load model {}", opts.model.display()))?;
-    run_transcribe_cpp_with(&model, samples, opts, progress)
+    Ok(Gguf { model, fallback: None, gpu_bytes: None })
+}
+
+/// Load what can be loaded ahead of the first file, and say where the
+/// speech model runs: "CPU", or "Vulkan0 (NVIDIA GeForce RTX 3060), 1.3 GB"
+/// with the GPU memory the model took. Parakeet and Qwen3-ASR are loaded
+/// here when models are kept (see [`keep_models`]); a Whisper model is
+/// loaded for each file, so for one of those this only names the device.
+pub fn prepare(opts: &Options) -> Result<String> {
+    use device::Target;
+    match Engine::for_model(&opts.model) {
+        Engine::TranscribeCpp => {
+            device::quiet_transcribe_cpp();
+            let loaded = gguf_model(opts)?;
+            let on = loaded.model.device().ok().filter(|d| {
+                matches!(
+                    d.device_type,
+                    transcribe_cpp::DeviceType::Gpu | transcribe_cpp::DeviceType::Igpu
+                )
+            });
+            Ok(match on {
+                Some(d) => {
+                    let took = loaded
+                        .gpu_bytes
+                        .filter(|&bytes| bytes > 0)
+                        .map_or(String::new(), |b| format!(", {}", device::format_bytes(b)));
+                    format!("{} ({}){took}", d.name, d.description)
+                }
+                None => "CPU".to_owned(),
+            })
+        }
+        Engine::Whisper => Ok(match opts.device.resolve()? {
+            Target::Gpu { gpu, .. } => gpu.to_string(),
+            Target::Cpu => "CPU".to_owned(),
+            Target::Native => device::gpus().first().map_or("CPU".to_owned(), |gpu| gpu.to_string()),
+        }),
+    }
 }
 
 /// Keep loaded GGUF models (Parakeet, …) in memory between calls on the same thread, instead
@@ -604,7 +782,7 @@ pub fn keep_models(keep: bool) {
 static KEEP_MODELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
-    static CACHED_MODEL: std::cell::RefCell<Option<(PathBuf, transcribe_cpp::Model)>> =
+    static CACHED_MODEL: std::cell::RefCell<Option<(PathBuf, device::Device, Gguf)>> =
         const { std::cell::RefCell::new(None) };
 }
 

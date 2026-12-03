@@ -9,7 +9,7 @@ anyhow = "1.0.104"
 # Local date and time for naming and dating saved meetings. No default
 # features: the oldtime/serde baggage isn't needed, `clock` is.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "4.6.5", features = ["derive"] }
+clap = { version = "4.6.5", features = ["derive", "env"] }
 log = "0.4"
 cpal = "0.18.1"
 eframe = "0.35.0"
@@ -31,8 +31,20 @@ egui_kittest = { version = "0.35", features = ["eframe", "snapshot", "wgpu"] }
 # Same version egui_kittest renders into; composes the README screenshot.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-# Metal GPU acceleration exists only on Apple platforms; other targets
-# build whisper.cpp/llama.cpp for CPU.
+# GPU backends for Linux and Windows, off by default: without one of these
+# the build is CPU-only there, exactly as before. They switch on the same
+# backend in all three engines; which device is used is still chosen at run
+# time (`--device`, TRANSCRIBE_DEVICE, the app's device picker).
+#   vulkan  needs the Vulkan headers and glslc to build (Debian/Ubuntu:
+#           libvulkan-dev glslc spirv-headers); runs on NVIDIA, AMD and Intel
+#   cuda    needs the CUDA toolkit to build; NVIDIA only
+[features]
+vulkan = ["whisper-rs/vulkan", "llama-cpp-2/vulkan", "transcribe-cpp/vulkan"]
+cuda = ["whisper-rs/cuda", "llama-cpp-2/cuda", "transcribe-cpp/cuda"]
+
+# Metal GPU acceleration is always on for Apple platforms; other targets
+# build whisper.cpp/llama.cpp/transcribe.cpp for the CPU unless one of the
+# features above is given.
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["metal"] }
 llama-cpp-2 = { version = "0.1.154", features = ["metal"] }

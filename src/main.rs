@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use transcribe::device::{self, Device};
 use transcribe::download::{VAD_MODEL_FILE, VAD_MODEL_URL};
 use transcribe::{DiarizeModels, Options, Progress};
 
@@ -12,13 +13,24 @@ struct Args {
     /// Input audio or video file (mp3, m4a, wav, flac, ogg, mp4, mkv, webm,
     /// ...). Codecs the built-in decoder lacks, such as Opus and AC-3, are
     /// handed to ffmpeg if it is installed
-    #[arg(required_unless_present = "serve")]
+    #[arg(required_unless_present_any = ["serve", "devices"])]
     audio: Option<PathBuf>,
     /// Keep the model loaded and transcribe one file per line read from stdin; prints one
     /// JSON line per file ({"text": …} or {"error": …}). For callers that transcribe often
     /// (e.g. a phone assistant): the model is loaded once instead of for every file.
     #[arg(long)]
     serve: bool,
+
+    /// Where to run the model: "auto" (a discrete GPU if this build can use
+    /// one, else the CPU; falls back to the CPU if the GPU fails), "cpu",
+    /// "gpu" (the first GPU; failing to use it is an error) or "gpu:<n>"
+    /// (see --devices). A build without a GPU backend always uses the CPU
+    #[arg(long, env = device::DEVICE_ENV, default_value = "auto")]
+    device: Device,
+
+    /// List the devices this build can use, and exit
+    #[arg(long)]
+    devices: bool,
 
     /// Path to a speech model: a ggml Whisper .bin, or the Parakeet .gguf
     /// (see download-model.sh)
@@ -87,6 +99,14 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
+    if args.devices {
+        return list_devices();
+    }
+    if args.device == Device::Cpu {
+        // Pinned to the CPU for the life of the process: keep the GPU
+        // drivers from being loaded at all.
+        device::keep_gpus_out();
+    }
     if !args.model.exists() {
         bail!(
             "model not found at {}\nrun ./download-model.sh to fetch it",
@@ -159,6 +179,7 @@ fn main() -> Result<()> {
         known_speakers: profiles.iter().map(|p| p.name.clone()).collect(),
         context: vocabulary,
         vad_model,
+        device: args.device,
         diarize: args.diarize.then_some(DiarizeModels {
             segmentation_model: args.segmentation_model,
             embedding_model: args.embedding_model,
@@ -231,7 +252,10 @@ fn serve(opts: &Options) -> Result<()> {
     use std::io::{BufRead, Write};
     transcribe::keep_models(true);
     let mut out = std::io::stdout().lock();
-    eprintln!("serving: one audio file path per line");
+    // Loads the model, so that a GPU that cannot take it is known (and
+    // given up for the CPU) before the first caller is waiting.
+    let on = transcribe::prepare(opts)?;
+    eprintln!("serving on {on}: one audio file path per line");
     for line in std::io::stdin().lock().lines() {
         let path = line?;
         let path = path.trim();
@@ -244,6 +268,43 @@ fn serve(opts: &Options) -> Result<()> {
         };
         writeln!(out, "{reply}")?;
         out.flush()?;
+    }
+    Ok(())
+}
+
+/// `--devices`: what `--device` can choose from in this build.
+fn list_devices() -> Result<()> {
+    let gpus = device::gpus();
+    println!("cpu");
+    for gpu in &gpus {
+        let memory = if gpu.memory_total > 0 {
+            format!(
+                ", {} ({} free)",
+                device::format_bytes(gpu.memory_total),
+                device::format_bytes(gpu.memory_free)
+            )
+        } else {
+            String::new()
+        };
+        let integrated = if gpu.integrated { ", integrated" } else { "" };
+        println!("gpu:{}  {gpu}{integrated}{memory}", gpu.index);
+    }
+    if gpus.is_empty() {
+        if cfg!(any(feature = "vulkan", feature = "cuda", target_os = "macos")) {
+            eprintln!("no GPU: no driver offers a device to this build's GPU backend");
+        } else {
+            eprintln!(
+                "no GPU: this build has no GPU backend \
+                 (build with `--features vulkan` or `--features cuda`)"
+            );
+        }
+    } else if cfg!(target_os = "macos") {
+        eprintln!("auto uses gpu:0");
+    } else {
+        match gpus.iter().find(|gpu| !gpu.integrated) {
+            Some(gpu) => eprintln!("auto uses gpu:{}", gpu.index),
+            None => eprintln!("auto uses the cpu: integrated GPUs are only used when asked for"),
+        }
     }
     Ok(())
 }

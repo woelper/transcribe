@@ -231,6 +231,65 @@ the Rust toolchain, so `cargo clean` doesn't take it away. Without
 `--install` the script only builds the package; `sudo apt remove
 transcribe` uninstalls it.
 
+### GPU on Linux
+
+Released builds and a plain `cargo build --release` use the CPU on Linux
+and Windows. To use a graphics card, build with a GPU backend:
+
+```sh
+sudo apt install libvulkan-dev glslc spirv-headers   # Debian/Ubuntu
+cargo build --release --features vulkan              # NVIDIA, AMD, Intel
+cargo build --release --features cuda                # NVIDIA only; needs the CUDA toolkit
+```
+
+The backend covers all three engines: Whisper, Parakeet/Qwen3-ASR and the
+summary model. Which device is used is decided when the program runs:
+
+| `--device` | |
+|---|---|
+| `auto` (default) | a dedicated graphics card if there is one, else the CPU. If the card cannot take the model (no driver, not enough memory), one line on stderr says so and the CPU is used |
+| `cpu` | the CPU. The GPU drivers are not even loaded |
+| `gpu` | the first GPU. Failing to use it is an error, so a wrong setup shows |
+| `gpu:<n>` | GPU number `n` from `transcribe --devices` |
+
+`TRANSCRIBE_DEVICE` sets the default for `--device`, so a program that
+starts `transcribe` can pin the device without passing new arguments. The
+app has the same choice as a **device** picker next to the summary model,
+shown only when the build can use a GPU.
+
+`auto` leaves integrated graphics alone: they share the CPU's memory and
+are usually slower than the CPU itself (on an Intel UHD 770, Parakeet took
+0.6 s for five seconds of speech against 0.37 s on the CPU). Ask for one
+with `--device gpu` if you want to try. Software renderers such as
+llvmpipe are never offered.
+
+Things to know about a Vulkan build:
+
+- It needs the Vulkan loader (`libvulkan1`) at run time, even to run on the
+  CPU.
+- `CUDA_VISIBLE_DEVICES=` does not hide a card from Vulkan. To keep a
+  process off the GPU, set `TRANSCRIBE_DEVICE=cpu`.
+- Each `transcribe` process loads its own copy of the model into GPU
+  memory.
+- A summary written on the GPU can be worded differently from one written
+  on the CPU; transcripts came out identical in testing.
+
+A build is tuned for the processor it is built on: copied to an older
+machine, it stops with "Illegal instruction". For a binary that runs on
+any x86-64 processor from about 2015 on (AVX2) at full speed, build with
+
+```sh
+TRANSCRIBE_CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON" \
+  cargo build --release --features vulkan
+```
+
+`-DGGML_NATIVE=OFF` alone turns off every vector instruction and is about
+five times slower.
+
+`transcribe --serve` names the device it loaded the model on when it
+starts, e.g. `serving on Vulkan0 (NVIDIA GeForce RTX 3060), 1.3 GB`, with
+the GPU memory the model took where the driver reports it.
+
 To get a double-clickable **Transcribe.app**, install [cargo-bundle](https://github.com/burtonageo/cargo-bundle)
 and run `./bundle.sh` (not `cargo bundle` directly — the script picks the GUI
 binary and adds the microphone usage description macOS requires). The app
@@ -264,6 +323,9 @@ transcribe.cpp (Parakeet, Qwen3-ASR).
 | `--no-vad` | decode silence too instead of skipping it with the Silero VAD model |
 | `-p <text>` | initial prompt — seed names/jargon or bias output style |
 | `--translate` | translate to English |
+| `--device <d>` | `auto`, `cpu`, `gpu` or `gpu:<n>` (default: `TRANSCRIBE_DEVICE`, else `auto`); see [GPU on Linux](#gpu-on-linux) |
+| `--devices` | list the devices this build can use, and exit |
+| `--serve` | keep the model loaded and transcribe one file per line read from stdin, answering each with one JSON line |
 | `--max-speakers <n>` | cap on distinct speakers for `-d` (default 8) |
 | `--speaker-threshold <x>` | voice-similarity cutoff for `-d` (default 0.5); lower merges speakers, higher splits them |
 
@@ -308,4 +370,5 @@ Pushing the tag (`git push origin HEAD --follow-tags`) triggers a GitHub
 Actions workflow that builds macOS (Transcribe.app, arm64), Linux, and
 Windows artifacts and attaches them to a [release](https://github.com/woelper/transcribe/releases)
 whose notes are taken from the tag body. Only macOS gets Metal
-acceleration; the other targets run whisper on CPU.
+acceleration; the other released builds run on the CPU (a GPU build for
+Linux is built from source, see [GPU on Linux](#gpu-on-linux)).

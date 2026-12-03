@@ -52,6 +52,7 @@ fn main() -> anyhow::Result<()> {
         )),
         vocabulary: String::new(),
         dir: dir.clone(),
+        device: transcribe::device::Device::Auto,
     };
 
     let status = Arc::new(Mutex::new(auto::Status::default()));

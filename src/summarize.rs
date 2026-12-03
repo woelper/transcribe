@@ -5,10 +5,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result, anyhow};
+
+use crate::device::{self, Device, Target};
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
 use llama_cpp_2::TokenToStringError;
 use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
@@ -166,6 +168,7 @@ pub fn summarize(
     transcript: &str,
     context: &str,
     vocabulary: &str,
+    device: Device,
     on_progress: &dyn Fn(&str),
 ) -> Result<String> {
     let build_user = |transcript: &str| {
@@ -190,6 +193,7 @@ pub fn summarize(
         transcript,
         N_CTX,
         MAX_OUTPUT_TOKENS,
+        device,
         on_progress,
     )?;
     Ok(strip_unspoken_currency(&summary, transcript))
@@ -220,7 +224,12 @@ const LABEL_N_CTX: u32 = 8192;
 const LABEL_MAX_OUTPUT_TOKENS: usize = 128;
 
 /// Title and one-sentence gist for a finished transcript.
-pub fn label(model_path: &Path, transcript: &str, vocabulary: &str) -> Result<Label> {
+pub fn label(
+    model_path: &Path,
+    transcript: &str,
+    vocabulary: &str,
+    device: Device,
+) -> Result<Label> {
     let build_user = |transcript: &str| {
         let mut user = String::new();
         let terms = crate::vocabulary_terms(vocabulary);
@@ -240,6 +249,7 @@ pub fn label(model_path: &Path, transcript: &str, vocabulary: &str) -> Result<La
         transcript,
         LABEL_N_CTX,
         LABEL_MAX_OUTPUT_TOKENS,
+        device,
         &|_| {},
     )?;
     let label = parse_label(&text);
@@ -325,7 +335,11 @@ fn strip_unspoken_currency(summary: &str, transcript: &str) -> String {
 
 /// Run one chat-model generation: load the model, fit the prompt into the
 /// context window (trimming the transcript's middle when it doesn't fit),
-/// decode, and stream the answer to `on_progress`.
+/// decode, and stream the answer to `on_progress`. A GPU that
+/// [`Device::Auto`] picked and that fails before the first word is out
+/// (loading the model, or the first decode, which is where a device short
+/// of memory shows) gives way to the CPU.
+#[allow(clippy::too_many_arguments)]
 fn generate(
     model_path: &Path,
     system: &str,
@@ -333,15 +347,75 @@ fn generate(
     transcript: &str,
     n_ctx: u32,
     max_output: usize,
+    device: Device,
     on_progress: &dyn Fn(&str),
 ) -> Result<String> {
     anyhow::ensure!(!transcript.trim().is_empty(), "nothing to summarize");
+    let target = device.resolve()?;
+    let started = std::cell::Cell::new(false);
+    let streamed = |text: &str| {
+        started.set(true);
+        on_progress(text);
+    };
+    let run = |target: &Target, on_progress: &dyn Fn(&str)| {
+        generate_on(model_path, system, build_user, transcript, n_ctx, max_output, target, on_progress)
+    };
+    match run(&target, &streamed) {
+        Err(e) if target.falls_back() && !started.get() => {
+            if let Target::Gpu { gpu, .. } = &target {
+                device::fell_back(gpu, "the summary model", &format!("{e:#}"));
+            }
+            run(&Target::Cpu, on_progress)
+        }
+        result => result,
+    }
+}
+
+/// Where llama.cpp should put the model's layers.
+fn model_params(target: &Target) -> LlamaModelParams {
+    let params = LlamaModelParams::default();
+    match target {
+        // Offload every layer to Metal; a build without a GPU backend has
+        // nowhere to offload to and is left as it is.
+        Target::Native if cfg!(target_os = "macos") => params.with_n_gpu_layers(u32::MAX),
+        Target::Native => params,
+        // Single-device mode with no device: nothing is offloaded, and
+        // llama.cpp does not reach for the GPUs it would otherwise use
+        // unasked.
+        Target::Cpu => params
+            .with_split_mode(LlamaSplitMode::None)
+            .with_main_gpu(-1)
+            .with_n_gpu_layers(0),
+        // Single-device mode on that GPU. llama.cpp counts the discrete
+        // GPUs, or failing any the first integrated one, in the order
+        // `device::gpus` lists them, so the number carries over; a number
+        // it does not have fails the load.
+        //
+        // Deliberately not `with_devices` / `list_llama_ggml_backend_devices`:
+        // they call into ggml straight from Rust, which makes the linker
+        // take llama.cpp's copy of ggml next to transcribe.cpp's and fail
+        // on the duplicate symbols.
+        Target::Gpu { gpu, .. } => params
+            .with_split_mode(LlamaSplitMode::None)
+            .with_main_gpu(gpu.index as i32)
+            .with_n_gpu_layers(u32::MAX),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_on(
+    model_path: &Path,
+    system: &str,
+    build_user: &dyn Fn(&str) -> String,
+    transcript: &str,
+    n_ctx: u32,
+    max_output: usize,
+    target: &Target,
+    on_progress: &dyn Fn(&str),
+) -> Result<String> {
     let backend = backend()?;
 
-    let model_params = LlamaModelParams::default();
-    // Offload every layer to Metal; other platforms stay on the CPU.
-    #[cfg(target_os = "macos")]
-    let model_params = model_params.with_n_gpu_layers(u32::MAX);
+    let model_params = model_params(target);
     let model = LlamaModel::load_from_file(backend, model_path, &model_params)
         .with_context(|| format!("failed to load model {}", model_path.display()))?;
     let template = model

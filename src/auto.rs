@@ -500,6 +500,8 @@ pub struct Settings {
     pub vocabulary: String,
     /// Where finished meetings are written.
     pub dir: PathBuf,
+    /// Where the speech and summary models run.
+    pub device: crate::device::Device,
 }
 
 fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -659,6 +661,7 @@ fn transcribe_chunk(
         // by hand.
         diarize: None,
         timestamps: false,
+        device: settings.device,
         ..Options::default()
     };
     let secs = samples.len() as f64 / crate::WHISPER_SAMPLE_RATE as f64;
@@ -690,7 +693,7 @@ fn describe(
         return meta;
     };
     lock(status).note = "naming the meeting ...".into();
-    match crate::summarize::label(model, transcript, &settings.vocabulary) {
+    match crate::summarize::label(model, transcript, &settings.vocabulary, settings.device) {
         Ok(label) => {
             meta.title = label.title;
             meta.summary = label.summary;

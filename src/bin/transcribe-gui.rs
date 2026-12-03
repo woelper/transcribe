@@ -12,6 +12,7 @@ use egui_phosphor::fill::{
     USERS, WARNING,
 };
 use transcribe::auto;
+use transcribe::device::{self, Device};
 use transcribe::diarize::SpeakerProfile;
 use transcribe::download::{
     DEFAULT_SUMMARY_MODEL, DIARIZATION_MODELS, SUMMARY_MODELS, VAD_MODEL_FILE, summary_model_by_name,
@@ -547,6 +548,11 @@ struct App {
     /// What carries over to the next run (the chosen model).
     settings: settings::Settings,
     settings_path: PathBuf,
+    /// GPUs this build can run the models on; empty in a CPU-only build,
+    /// which then shows no device picker at all.
+    gpus: Vec<device::Gpu>,
+    /// Where the speech and summary models run.
+    compute: Device,
 }
 
 /// Auto mode's side of the app: the capture stream on this thread, the
@@ -598,6 +604,11 @@ impl App {
         let settings = settings::load(&settings_path);
         let model = remembered_model(&settings);
         let summary_model = remembered_summary_model(&settings);
+        // Not in tests: the screenshots must not depend on the hardware
+        // they are rendered on.
+        let gpus = if cfg!(test) { Vec::new() } else { device::gpus() };
+        let compute = remembered_device(&settings, &gpus);
+        log::info!("compute device {compute}; {} GPU(s) usable", gpus.len());
         log::info!("models dir {models_dir:?}; {} enrolled speaker(s)", profiles.len());
         let status = match &models_dir {
             None => "error: models/ directory not found — run the download \
@@ -656,6 +667,8 @@ impl App {
             transcripts_dir: transcripts::transcripts_dir(),
             settings,
             settings_path,
+            gpus,
+            compute,
         };
         // A fresh install has no model yet: fetch the default one right
         // away instead of waiting for the user to pick one.
@@ -796,6 +809,53 @@ impl App {
                 );
             if picked {
                 self.remember_summary_model();
+            }
+        });
+    }
+
+    /// Where the models run. Only shown when the build can use a GPU at
+    /// all; otherwise there is nothing to choose.
+    fn device_picker(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        if self.gpus.is_empty() {
+            return;
+        }
+        ui.add_enabled_ui(enabled, |ui| {
+            let before = self.compute;
+            ui.label("device");
+            let label = |device: Device, gpus: &[device::Gpu]| match device {
+                Device::Auto => "auto".to_owned(),
+                Device::Cpu => "CPU".to_owned(),
+                Device::Gpu(n) => gpus
+                    .get(n.unwrap_or(0))
+                    .map_or("GPU".to_owned(), |gpu| gpu.description.clone()),
+            };
+            egui::ComboBox::from_id_salt("compute-device")
+                .selected_text(label(self.compute, &self.gpus))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.compute, Device::Auto, "auto");
+                    ui.selectable_value(&mut self.compute, Device::Cpu, "CPU");
+                    for gpu in &self.gpus {
+                        let memory = if gpu.memory_total > 0 {
+                            format!("  ({})", device::format_bytes(gpu.memory_total))
+                        } else {
+                            String::new()
+                        };
+                        ui.selectable_value(
+                            &mut self.compute,
+                            Device::Gpu(Some(gpu.index)),
+                            format!("{}{memory}", gpu.description),
+                        );
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "where the speech and summary models run — auto uses a                      dedicated graphics card when there is one and falls back                      to the CPU if it cannot take the model",
+                );
+            if self.compute != before {
+                self.settings.device = Some(self.compute.to_string());
+                if let Err(e) = settings::save(&self.settings_path, &self.settings) {
+                    log::error!("could not save settings: {e:#}");
+                }
             }
         });
     }
@@ -945,13 +1005,14 @@ impl App {
         let transcript = self.transcript.clone();
         let context = self.context.clone();
         let vocabulary = self.vocabulary.clone();
+        let compute = self.compute;
         std::thread::spawn(move || {
             let progress = {
                 let job = job.clone();
                 move |text: &str| job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).live = text.to_owned()
             };
             let result = guarded(|| {
-                transcribe::summarize::summarize(&path, &transcript, &context, &vocabulary, &progress)
+                transcribe::summarize::summarize(&path, &transcript, &context, &vocabulary, compute, &progress)
             });
             job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).result = Some(result);
         });
@@ -1077,6 +1138,7 @@ impl App {
                 max_speakers: self.max_speakers.unwrap_or(8),
                 ..DiarizeModels::default()
             }),
+            device: self.compute,
             ..Options::default()
         };
         enum Input {
@@ -1182,6 +1244,7 @@ impl App {
             summary_model: self.summary_model_path(),
             vocabulary: self.vocabulary.clone(),
             dir: self.transcripts_dir.clone(),
+            device: self.compute,
         };
         log::info!(
             "auto mode on: {} Hz from {:?}, {} model, {:.0}s gap",
@@ -1877,6 +1940,7 @@ impl eframe::App for App {
             // speaker count clipped at narrow widths.
             ui.horizontal_wrapped(|ui| {
                 self.summary_model_picker(ui, model_enabled);
+                self.device_picker(ui, model_enabled);
                 if ui
                     .add_enabled(prompt_supported, egui::Button::new(format!("{BOOK_OPEN} Vocabulary…")))
                     .on_hover_text("terms Whisper should spell correctly — product names, people, acronyms")
@@ -2486,6 +2550,16 @@ fn log_text() -> bool {
 }
 
 /// Same as [`remembered_model`], for the summary model.
+/// The device picked last time, if it still exists; auto otherwise (a
+/// first run, a card that was removed, a settings file from elsewhere).
+fn remembered_device(settings: &settings::Settings, gpus: &[device::Gpu]) -> Device {
+    match settings.device.as_deref().and_then(|d| d.parse().ok()) {
+        Some(Device::Gpu(n)) if n.unwrap_or(0) >= gpus.len() => Device::Auto,
+        Some(device) => device,
+        None => Device::Auto,
+    }
+}
+
 fn remembered_summary_model(settings: &settings::Settings) -> String {
     match settings.summary_model.as_deref() {
         Some(name) if summary_model_by_name(name).is_some() => name.to_owned(),
@@ -2974,6 +3048,21 @@ mod tests {
     /// Same for the summary model: the three sizes are a user's choice to
     /// keep, and a name from another build must not strand them on a
     /// model that isn't offered.
+    #[test]
+    fn the_last_picked_device_is_restored_if_it_still_exists() {
+        use transcribe::settings::Settings;
+        let remembered = |device: Option<&str>| {
+            super::remembered_device(
+                &Settings { device: device.map(str::to_owned), ..Settings::default() },
+                &[],
+            )
+        };
+        assert_eq!(remembered(None), super::Device::Auto, "first run");
+        assert_eq!(remembered(Some("cpu")), super::Device::Cpu);
+        assert_eq!(remembered(Some("gpu:0")), super::Device::Auto, "the card is gone");
+        assert_eq!(remembered(Some("nonsense")), super::Device::Auto);
+    }
+
     #[test]
     fn the_last_picked_summary_model_is_restored() {
         use transcribe::settings::Settings;

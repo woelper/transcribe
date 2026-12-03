@@ -21,6 +21,10 @@ pub struct Settings {
     pub model: Option<String>,
     /// Summary model last picked, by name, with the same fallback.
     pub summary_model: Option<String>,
+    /// Compute device last picked ("auto", "cpu", "gpu:0", …), as
+    /// [`crate::device::Device`] parses it. None, or a device that is no
+    /// longer there, means auto.
+    pub device: Option<String>,
 }
 
 /// Locate the settings file the same way as [`crate::speakers_path`].
@@ -85,6 +89,7 @@ mod tests {
         let settings = Settings {
             model: Some("parakeet-tdt-0.6b-v3".into()),
             summary_model: Some("qwen3.5-35b-a3b".into()),
+            device: Some("gpu:0".into()),
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);

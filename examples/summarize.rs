@@ -28,17 +28,21 @@ fn main() -> anyhow::Result<()> {
             .join(default_summary_model().file),
     };
 
+    // Same default as the `transcribe` command line: TRANSCRIBE_DEVICE.
+    let device: transcribe::device::Device = std::env::var(transcribe::device::DEVICE_ENV)
+        .unwrap_or_default()
+        .parse()?;
     let transcript = std::fs::read_to_string(text)?;
     let vocabulary = std::fs::read_to_string(transcribe::vocabulary_path()).unwrap_or_default();
     if label_only {
         let started = std::time::Instant::now();
-        let label = transcribe::summarize::label(&model, &transcript, &vocabulary)?;
+        let label = transcribe::summarize::label(&model, &transcript, &vocabulary, device)?;
         eprintln!("labelled in {:.1}s", started.elapsed().as_secs_f64());
         println!("Title:   {}", label.title);
         println!("Summary: {}", label.summary);
         return Ok(());
     }
-    let summary = transcribe::summarize::summarize(&model, &transcript, "", &vocabulary, &|partial| {
+    let summary = transcribe::summarize::summarize(&model, &transcript, "", &vocabulary, device, &|partial| {
         eprint!("\r{} chars ...", partial.len());
         let _ = std::io::stderr().flush();
     })?;
