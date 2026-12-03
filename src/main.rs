@@ -21,6 +21,22 @@ struct Args {
     #[arg(long)]
     serve: bool,
 
+    /// The other side of a call, recorded as its own track (what the
+    /// computer played); AUDIO is then the microphone. Lines are labelled
+    /// "Me" and "Them", and words the microphone picked up from the
+    /// speakers are dropped from its track
+    #[arg(long, value_name = "AUDIO")]
+    them: Option<PathBuf>,
+
+    /// Label for the microphone's lines with --them
+    #[arg(long, default_value = "Me", requires = "them")]
+    me_label: String,
+
+    /// Label for the other side's lines with --them (with --diarize and
+    /// several voices there, they are told apart instead)
+    #[arg(long, default_value = "Them", requires = "them")]
+    them_label: String,
+
     /// Where to run the model: "auto" (a discrete GPU if this build can use
     /// one, else the CPU; falls back to the CPU if the GPU fails), "cpu",
     /// "gpu" (the first GPU; failing to use it is an error) or "gpu:<n>"
@@ -193,8 +209,7 @@ fn main() -> Result<()> {
         return serve(&opts);
     }
     let audio = args.audio.expect("required unless --serve");
-    eprintln!("decoding {} ...", audio.display());
-    let transcript = transcribe::transcribe(&audio, &opts, |progress| match progress {
+    let report = |progress| match progress {
         Progress::Decoded { audio_secs, took_secs } => {
             eprintln!("decoded {audio_secs:.1}s of audio in {took_secs:.1}s");
         }
@@ -207,7 +222,20 @@ fn main() -> Result<()> {
         Progress::Transcribed { took_secs, realtime_factor } => {
             eprintln!("\rtranscribed in {took_secs:.1}s ({realtime_factor:.1}x realtime)");
         }
-    })?;
+    };
+    let transcript = match &args.them {
+        None => {
+            eprintln!("decoding {} ...", audio.display());
+            transcribe::transcribe(&audio, &opts, report)?
+        }
+        Some(them) => {
+            eprintln!("decoding {} and {} ...", audio.display(), them.display());
+            let me = transcribe::decode_to_mono_16k(&audio)?;
+            let them = transcribe::decode_to_mono_16k(them)?;
+            let labels = transcribe::call::Labels { me: args.me_label, them: args.them_label };
+            transcribe::call::transcribe_call(me, them, &opts, &labels, report)?
+        }
+    };
     if let Some(speakers) = transcript.speakers {
         eprintln!("{speakers} speaker(s) in the transcript");
     }

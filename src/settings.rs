@@ -25,6 +25,8 @@ pub struct Settings {
     /// [`crate::device::Device`] parses it. None, or a device that is no
     /// longer there, means auto.
     pub device: Option<String>,
+    /// Record the computer's sound next to the microphone (a call).
+    pub record_call: bool,
 }
 
 /// Locate the settings file the same way as [`crate::speakers_path`].
@@ -90,6 +92,7 @@ mod tests {
             model: Some("parakeet-tdt-0.6b-v3".into()),
             summary_model: Some("qwen3.5-35b-a3b".into()),
             device: Some("gpu:0".into()),
+            record_call: true,
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);

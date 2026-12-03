@@ -9,7 +9,7 @@ use eframe::egui;
 use egui_phosphor::fill::{
     ARROWS_CLOCKWISE, BOOK_OPEN, BROADCAST, CHECK, CLOCK_COUNTER_CLOCKWISE, COPY, DOWNLOAD_SIMPLE,
     EAR, FLOPPY_DISK, FOLDER_OPEN, LIST_BULLETS, MICROPHONE, NOTE_PENCIL, RECORD, STOP, TRASH,
-    USERS, WARNING,
+    SPEAKER_HIGH, USERS, WARNING,
 };
 use transcribe::auto;
 use transcribe::device::{self, Device};
@@ -18,7 +18,7 @@ use transcribe::download::{
     DEFAULT_SUMMARY_MODEL, DIARIZATION_MODELS, SUMMARY_MODELS, VAD_MODEL_FILE, summary_model_by_name,
     VAD_MODEL_URL, SPEECH_MODELS, model_by_name,
 };
-use transcribe::recorder::{self, Recorder};
+use transcribe::recorder::{self, CallRecorder, Recorder};
 use transcribe::{settings, transcripts};
 use transcribe::{DiarizeModels, Engine, Options, Progress, SpeakerVoice, Transcript};
 
@@ -29,6 +29,8 @@ const MIC_PLIST_ERROR: &str = "error: this app bundle was built without micropho
     Rebuild the bundle with ./bundle.sh instead of `cargo bundle`";
 
 fn main() -> eframe::Result {
+    // First, while this is the only thread: it may set an env variable.
+    recorder::init();
     // Log file next to the exe (see applog), and every panic into it.
     let log_path = transcribe::applog::init();
     transcribe::applog::log_panics();
@@ -414,7 +416,51 @@ fn guarded<T>(work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
 struct Finishing {
     fraction: f32,
     secs: f64,
-    result: Option<anyhow::Result<Vec<f32>>>,
+    result: Option<anyhow::Result<Takes>>,
+}
+
+/// A manual recording in progress: the microphone alone, or a call (the
+/// microphone and the computer's sound as two tracks, see `transcribe::call`).
+enum Capture {
+    Mic(Recorder),
+    Call(CallRecorder),
+}
+
+impl Capture {
+    fn level(&self) -> f32 {
+        match self {
+            Capture::Mic(r) => r.level(),
+            Capture::Call(c) => c.level(),
+        }
+    }
+
+    /// The computer's sound, for a call.
+    fn system_level(&self) -> Option<f32> {
+        match self {
+            Capture::Mic(_) => None,
+            Capture::Call(c) => Some(c.system_level()),
+        }
+    }
+
+    fn duration_secs(&self) -> f64 {
+        match self {
+            Capture::Mic(r) => r.duration_secs(),
+            Capture::Call(c) => c.duration_secs(),
+        }
+    }
+
+    fn error(&self) -> Option<String> {
+        match self {
+            Capture::Mic(r) => r.error(),
+            Capture::Call(c) => c.error(),
+        }
+    }
+}
+
+/// A finished recording at 16 kHz: one track, or a call's two.
+enum Takes {
+    Mono(Vec<f32>),
+    Call { me: Vec<f32>, them: Vec<f32> },
 }
 
 /// An action that would throw away the current, untranscribed recording.
@@ -437,7 +483,9 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// What gets transcribed: a loaded file or an in-memory recording.
 enum Source {
     File(PathBuf),
-    Recording { samples: Arc<Vec<f32>>, secs: f64 },
+    /// `them` is the computer's sound of a call recording; `samples` is
+    /// then the microphone.
+    Recording { samples: Arc<Vec<f32>>, them: Option<Arc<Vec<f32>>>, secs: f64 },
 }
 
 impl Source {
@@ -447,7 +495,12 @@ impl Source {
             // Past tense: this is the finished take sitting in memory. The
             // live counter while the mic is open says "recording" instead,
             // and the two were indistinguishable.
-            Source::Recording { secs, .. } => format!("recorded ({})", format_mmss(*secs)),
+            Source::Recording { secs, them: None, .. } => {
+                format!("recorded ({})", format_mmss(*secs))
+            }
+            Source::Recording { secs, them: Some(_), .. } => {
+                format!("recorded call ({})", format_mmss(*secs))
+            }
         }
     }
 }
@@ -480,7 +533,14 @@ struct App {
     source: Option<Source>,
     devices: Vec<String>,
     device: Option<String>, // None = system default input
-    recorder: Option<Recorder>,
+    recorder: Option<Capture>,
+    /// Record the computer's sound too, as the other side of a call.
+    record_call: bool,
+    /// Whether this machine can record its own sound at all; the call
+    /// toggle is only offered then.
+    system_audio: bool,
+    /// Recent levels of the computer's sound while recording a call.
+    system_level_history: VecDeque<f32>,
     /// A stopped recording being resampled on a worker thread.
     finishing: Option<Arc<Mutex<Finishing>>>,
     diarize: bool,
@@ -608,6 +668,7 @@ impl App {
         // they are rendered on.
         let gpus = if cfg!(test) { Vec::new() } else { device::gpus() };
         let compute = remembered_device(&settings, &gpus);
+        let system_audio = !cfg!(test) && recorder::system_audio_available();
         log::info!("compute device {compute}; {} GPU(s) usable", gpus.len());
         log::info!("models dir {models_dir:?}; {} enrolled speaker(s)", profiles.len());
         let status = match &models_dir {
@@ -622,6 +683,9 @@ impl App {
             devices: recorder::input_devices(),
             device: None,
             recorder: None,
+            record_call: settings.record_call && system_audio,
+            system_audio,
+            system_level_history: VecDeque::new(),
             finishing: None,
             diarize: false,
             timestamps: false,
@@ -849,7 +913,9 @@ impl App {
                 })
                 .response
                 .on_hover_text(
-                    "where the speech and summary models run — auto uses a                      dedicated graphics card when there is one and falls back                      to the CPU if it cannot take the model",
+                    "where the speech and summary models run — auto uses a \
+                     dedicated graphics card when there is one and falls back \
+                     to the CPU if it cannot take the model",
                 );
             if self.compute != before {
                 self.settings.device = Some(self.compute.to_string());
@@ -1144,10 +1210,14 @@ impl App {
         enum Input {
             File(PathBuf),
             Samples(Arc<Vec<f32>>),
+            Call(Arc<Vec<f32>>, Arc<Vec<f32>>),
         }
         let input = match source {
             Source::File(path) => Input::File(path.clone()),
-            Source::Recording { samples, .. } => Input::Samples(samples.clone()),
+            Source::Recording { samples, them: None, .. } => Input::Samples(samples.clone()),
+            Source::Recording { samples, them: Some(them), .. } => {
+                Input::Call(samples.clone(), them.clone())
+            }
         };
         std::thread::spawn(move || {
             // The VAD model is tiny; fetch it inline on first use. If that
@@ -1188,6 +1258,13 @@ impl App {
                 Input::Samples(samples) => {
                     transcribe::transcribe_samples((*samples).clone(), &opts, progress)
                 }
+                Input::Call(me, them) => transcribe::call::transcribe_call(
+                    (*me).clone(),
+                    (*them).clone(),
+                    &opts,
+                    &transcribe::call::Labels::default(),
+                    progress,
+                ),
             });
             job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).result = Some(result);
         });
@@ -1365,7 +1442,7 @@ impl App {
         match finishing.result.take() {
             // Whisper hallucinates phrases like "Thank you." on silence,
             // so refuse to transcribe a recording with no signal in it.
-            Some(Ok(samples)) if is_silent(&samples) => {
+            Some(Ok(takes)) if takes.is_silent() => {
                 self.finishing = None;
                 self.status = "error: the recording contains no audio signal — \
                     check that the input device isn't muted and that this app has \
@@ -1373,11 +1450,17 @@ impl App {
                     .into();
                 None
             }
-            Some(Ok(samples)) => {
+            Some(Ok(takes)) => {
                 self.finishing = None;
-                self.source = Some(Source::Recording {
-                    samples: Arc::new(samples),
-                    secs,
+                self.source = Some(match takes {
+                    Takes::Mono(samples) => {
+                        Source::Recording { samples: Arc::new(samples), them: None, secs }
+                    }
+                    Takes::Call { me, them } => Source::Recording {
+                        samples: Arc::new(me),
+                        them: Some(Arc::new(them)),
+                        secs,
+                    },
                 });
                 self.source_transcribed = false;
                 self.status = format!("recorded {}", format_mmss(secs));
@@ -1588,14 +1671,28 @@ impl App {
         }
     }
 
+    /// Open the input for a manual recording: the chosen microphone, plus
+    /// the computer's sound when recording a call.
+    fn start_capture(&self) -> anyhow::Result<Capture> {
+        if self.record_call {
+            Ok(Capture::Call(CallRecorder::start(self.device.as_deref())?))
+        } else {
+            Ok(Capture::Mic(Recorder::start(self.device.as_deref())?))
+        }
+    }
+
     fn toggle_recording(&mut self) {
         match self.recorder.take() {
             None if !mic_usage_declared() => {
                 self.status = MIC_PLIST_ERROR.into();
             }
-            None => match Recorder::start(self.device.as_deref()) {
+            None => match self.start_capture() {
                 Ok(recorder) => {
-                    log::info!("recording from {:?}", self.device);
+                    log::info!(
+                        "recording from {:?}{}",
+                        self.device,
+                        if self.record_call { " and the computer's sound" } else { "" }
+                    );
                     self.recorder = Some(recorder);
                     self.source = None;
                     self.transcript.clear();
@@ -1606,20 +1703,41 @@ impl App {
             Some(recorder) => {
                 // Stopping is cheap; resampling a long recording is not, so
                 // that runs on a worker and the status bar shows its progress.
-                let recording = recorder.stop();
+                enum Stopped {
+                    Mic(recorder::Recording),
+                    Call(recorder::CallRecording),
+                }
+                let (recording, secs) = match recorder {
+                    Capture::Mic(r) => {
+                        let r = r.stop();
+                        let secs = r.duration_secs();
+                        (Stopped::Mic(r), secs)
+                    }
+                    Capture::Call(c) => {
+                        let c = c.stop();
+                        let secs = c.duration_secs();
+                        (Stopped::Call(c), secs)
+                    }
+                };
                 let finishing = Arc::new(Mutex::new(Finishing {
                     fraction: 0.0,
-                    secs: recording.duration_secs(),
+                    secs,
                     result: None,
                 }));
                 self.finishing = Some(finishing.clone());
                 self.status.clear();
                 std::thread::spawn(move || {
                     let result = guarded(|| {
-                        recording.into_16k(&mut |fraction| {
+                        let mut progress = |fraction| {
                             finishing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fraction =
                                 fraction;
-                        })
+                        };
+                        match recording {
+                            Stopped::Mic(r) => r.into_16k(&mut progress).map(Takes::Mono),
+                            Stopped::Call(c) => c
+                                .into_16k(&mut progress)
+                                .map(|(me, them)| Takes::Call { me, them }),
+                        }
                     });
                     finishing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).result = Some(result);
                 });
@@ -1681,16 +1799,18 @@ impl eframe::App for App {
         // One sample per frame, paced by the repaint below. Auto mode and
         // manual recording never hold the input at the same time, so one
         // buffer serves both; whoever has it clears it when they let go.
-        let live_recorder =
-            if self.auto.on { self.auto.recorder.as_ref() } else { self.recorder.as_ref() };
-        match live_recorder {
-            Some(recorder) => {
-                if self.level_history.len() == LEVEL_HISTORY {
-                    self.level_history.pop_front();
-                }
-                self.level_history.push_back(recorder.level());
-            }
+        let live_level = if self.auto.on {
+            self.auto.recorder.as_ref().map(Recorder::level)
+        } else {
+            self.recorder.as_ref().map(Capture::level)
+        };
+        match live_level {
+            Some(level) => push_level(&mut self.level_history, level),
             None => self.level_history.clear(),
+        }
+        match self.recorder.as_ref().and_then(Capture::system_level) {
+            Some(level) if !self.auto.on => push_level(&mut self.system_level_history, level),
+            _ => self.system_level_history.clear(),
         }
 
         // Minimized or fully covered, nobody can see any of this, and
@@ -1768,6 +1888,25 @@ impl eframe::App for App {
                     });
                 if ui.button(ARROWS_CLOCKWISE).on_hover_text("refresh device list").clicked() {
                     self.devices = recorder::input_devices();
+                }
+                if self.system_audio {
+                    let call_toggle = ui
+                        .add_enabled_ui(!recording, |ui| {
+                            toggle(ui, &mut self.record_call, "+ computer sound")
+                        })
+                        .inner
+                        .on_hover_text(
+                            "record a call: the computer's sound (the other side) as a \
+                             second track next to the microphone. Lines are labelled \
+                             Me and Them, and what the microphone picks up from the \
+                             speakers is left out",
+                        );
+                    if call_toggle.changed() {
+                        self.settings.record_call = self.record_call;
+                        if let Err(e) = settings::save(&self.settings_path, &self.settings) {
+                            log::error!("could not save settings: {e:#}");
+                        }
+                    }
                 }
                 // Auto mode can't be flipped back on until the worker has
                 // finished filing the meeting it was in the middle of.
@@ -1860,6 +1999,15 @@ impl eframe::App for App {
                         let level = recorder.level();
                         level_meter(ui, &self.level_history, GREEN)
                             .on_hover_text("input level, last couple of seconds");
+                        // No "no signal" warning for this one: the other
+                        // side of a call is often quiet for a while.
+                        if recorder.system_level().is_some() {
+                            ui.label(SPEAKER_HIGH);
+                            level_meter(ui, &self.system_level_history, GREEN).on_hover_text(
+                                "the computer's sound (the other side of the call), \
+                                 last couple of seconds",
+                            );
+                        }
                         if level == 0.0 && recorder.duration_secs() > 2.0 {
                             ui.colored_label(ui.visuals().warn_fg_color, format!("{WARNING} no signal!"));
                         }
@@ -2675,6 +2823,25 @@ fn is_silent(samples: &[f32]) -> bool {
     samples.iter().all(|s| s.abs() < 1e-4)
 }
 
+impl Takes {
+    /// Nothing at all came in. For a call either track is enough: a call
+    /// where only the other side spoke is still worth transcribing.
+    fn is_silent(&self) -> bool {
+        match self {
+            Takes::Mono(samples) => is_silent(samples),
+            Takes::Call { me, them } => is_silent(me) && is_silent(them),
+        }
+    }
+}
+
+/// Add a level to a rolling history of [`LEVEL_HISTORY`] entries.
+fn push_level(history: &mut VecDeque<f32>, level: f32) {
+    if history.len() == LEVEL_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(level);
+}
+
 #[cfg(test)]
 mod tests {
     use eframe::egui;
@@ -2744,6 +2911,43 @@ mod tests {
         let app = harness.render().unwrap();
         let chrome = render_window_chrome(app.width() as f32);
         readme_screenshot(&chrome, &app).save("assets/screenshot.png").unwrap();
+    }
+
+    /// A call recorded as two tracks: the call toggle on, lines labelled
+    /// Me and Them.
+    #[test]
+    #[ignore]
+    fn ui_screenshot_call() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(860.0, 480.0))
+            .with_theme(egui::Theme::Light)
+            .build_eframe(|cc| {
+                super::setup_theme(&cc.egui_ctx);
+                let mut app = super::App::new();
+                app.models_dir = Some(fixture_models_dir());
+                app.model = super::DEFAULT_MODEL.to_owned();
+                app.summary_model = super::DEFAULT_SUMMARY_MODEL.to_owned();
+                // Not the spinner of a model download this machine may start.
+                app.download = None;
+                app.system_audio = true;
+                app.record_call = true;
+                app.source = Some(super::Source::Recording {
+                    samples: Default::default(),
+                    them: Some(Default::default()),
+                    secs: 754.0,
+                });
+                app.source_transcribed = true;
+                app.transcript = "\
+                    Them: Hi, thanks for making the time. Can you hear me okay?\n\
+                    Me: Yes, loud and clear. Shall we start with the rollout plan?\n\
+                    Them: Sure. We'd like to go live in the second week of March.\n\
+                    Me: That works for us if the test system is ready by February.\n"
+                    .into();
+                app.status = "done".into();
+                app
+            });
+        harness.run();
+        harness.snapshot("transcribe-gui-call");
     }
 
     /// A macOS-style title bar (traffic lights, centered title) on the

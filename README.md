@@ -25,7 +25,9 @@ app ever closes on its own, that file says why.
   (mp4, mov, mkv, webm) — the soundtrack is decoded in Rust via symphonia, no
   ffmpeg needed. Codecs symphonia lacks (Opus in webm/mkv screen recordings,
   AC-3 in movie rips, avi) are handed to `ffmpeg` if it is installed. Or hit
-  **Record** to capture from any audio input device.
+  **Record** to capture from any audio input device — with
+  **+ computer sound** on, a call is recorded as two tracks (see
+  [Recording calls](#recording-calls)).
 - **auto** listens by itself and files every meeting it hears, named after
   what was said (see [Auto mode](#auto-mode)). **History…** lists what it
   has filed.
@@ -156,10 +158,55 @@ headings, list markers, and `<!-- comments -->` are ignored:
 - Jane Doe
 ```
 
-### Recording system audio (YouTube, Zoom, ...)
+### Recording calls
 
-macOS doesn't expose "what's playing" as an input device, so capturing system
-audio needs a loopback driver such as [BlackHole](https://github.com/ExistentialAudio/BlackHole):
+Switch on **+ computer sound** next to the device picker and hit **Record**:
+the app records the microphone and what the computer plays (the other side
+of a Zoom, Teams or Meet call, a video) as two separate tracks, and
+transcribes each on its own:
+
+```
+Them: Hi, thanks for making the time. Can you hear me okay?
+Me: Yes, loud and clear. Shall we start with the rollout plan?
+```
+
+- Your own lines are labelled **Me** without any voice detection; with
+  **speakers** on, only the other side's voices are told apart (`Speaker 1`,
+  `Speaker 2`, enrolled names), and a single voice there stays **Them**.
+- Without headphones the microphone hears the speakers too, so the other
+  side's words turn up a second time in your track. Those lines are found
+  by their words — the same words, said by the other side at the same time —
+  and left out; a line where the echo runs straight into your reply loses
+  only the echoed words. Short replies ("okay", "thanks") are only dropped
+  as echo once the call has shown that the microphone echoes at all.
+- The two tracks are kept aligned to the clock: a sound server that pauses
+  the computer's sound while nothing plays leaves silence there, not a shift.
+
+Where it works:
+
+- **Linux**: with PulseAudio, or PipeWire with `pipewire-pulse` (the default
+  on current desktops) — the default output's monitor is recorded, nothing
+  to set up. The app talks to the sound server itself, so no libpulse is
+  needed. A system with only ALSA has no toggle.
+- **Windows**: the default output is recorded as a loopback.
+- **macOS 14.6 and later**: the default output is recorded through a
+  process tap; macOS asks once for permission to record system audio
+  (`./bundle.sh` puts the usage text into Info.plist).
+
+The CLI does the same for two files recorded elsewhere, e.g. by a call
+recorder that keeps the sides apart:
+
+```sh
+./target/release/transcribe -t me.wav --them them.wav
+```
+
+and `cargo run --release --example record-call -- 30 models/ggml-base.bin`
+records 30 seconds of a call and transcribes it.
+
+### Recording system audio with a loopback driver (older macOS)
+
+Before macOS 14.6, macOS doesn't expose "what's playing" to apps, so
+capturing system audio needs a loopback driver such as [BlackHole](https://github.com/ExistentialAudio/BlackHole):
 
 ```sh
 brew install blackhole-2ch
@@ -326,6 +373,8 @@ transcribe.cpp (Parakeet, Qwen3-ASR).
 | `--device <d>` | `auto`, `cpu`, `gpu` or `gpu:<n>` (default: `TRANSCRIBE_DEVICE`, else `auto`); see [GPU on Linux](#gpu-on-linux) |
 | `--devices` | list the devices this build can use, and exit |
 | `--serve` | keep the model loaded and transcribe one file per line read from stdin, answering each with one JSON line |
+| `--them <file>` | the other side of a call as its own track; the input file is then your microphone (see [Recording calls](#recording-calls)) |
+| `--me-label <s>` / `--them-label <s>` | labels for the two sides with `--them` (default `Me` / `Them`) |
 | `--max-speakers <n>` | cap on distinct speakers for `-d` (default 8) |
 | `--speaker-threshold <x>` | voice-similarity cutoff for `-d` (default 0.5); lower merges speakers, higher splits them |
 

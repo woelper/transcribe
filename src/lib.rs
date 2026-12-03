@@ -41,6 +41,7 @@ use whisper_rs::{
 
 pub mod applog;
 pub mod auto;
+pub mod call;
 pub mod device;
 pub mod diarize;
 pub mod download;
@@ -188,6 +189,7 @@ pub fn build_prompt(vocabulary_md: &str, context: &str) -> String {
 }
 
 /// Everything the pipeline needs besides the audio itself.
+#[derive(Clone)]
 pub struct Options {
     pub model: PathBuf,
     pub language: String,
@@ -235,6 +237,7 @@ impl Default for Options {
     }
 }
 
+#[derive(Clone)]
 pub struct DiarizeModels {
     pub segmentation_model: PathBuf,
     pub embedding_model: PathBuf,
@@ -380,7 +383,68 @@ where
 
 /// Like [`transcribe`], but on already-decoded 16 kHz mono PCM
 /// (e.g. from [`recorder::Recorder`]).
-pub fn transcribe_samples<F>(mut samples: Vec<f32>, opts: &Options, progress: F) -> Result<Transcript>
+pub fn transcribe_samples<F>(samples: Vec<f32>, opts: &Options, progress: F) -> Result<Transcript>
+where
+    F: Fn(Progress) + Send + Sync + 'static,
+{
+    let decoded = transcribe_lines(samples, opts, progress)?;
+    let text = format_lines(&decoded.lines, opts.timestamps);
+    finish_transcript(
+        text,
+        opts,
+        decoded.diarization,
+        decoded.speakers_seen,
+        decoded.speaker_numbers,
+        decoded.incomplete,
+    )
+}
+
+/// One line of a transcript before it is written out.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Line {
+    /// Start and end in centiseconds.
+    pub start: i64,
+    pub end: i64,
+    /// "Speaker 1", an enrolled name, "Me" … None without speaker labels.
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
+/// What [`transcribe_lines`] found: the lines, and what
+/// [`finish_transcript`] needs to describe the speakers in them.
+pub(crate) struct Decoded {
+    pub lines: Vec<Line>,
+    pub diarization: Option<diarize::Diarization>,
+    pub speakers_seen: std::collections::HashSet<usize>,
+    pub speaker_numbers: HashMap<usize, usize>,
+    pub incomplete: usize,
+}
+
+/// Transcript lines as text: "[00:00:01.000 --> 00:00:03.500]  Speaker 1: Hello"
+/// with timestamps, "Speaker 1: Hello" without, one per line.
+pub(crate) fn format_lines(lines: &[Line], timestamps: bool) -> String {
+    let mut text = String::new();
+    for line in lines {
+        if timestamps {
+            text.push_str(&format!(
+                "[{} --> {}]  ",
+                format_timestamp(line.start),
+                format_timestamp(line.end),
+            ));
+        }
+        if let Some(speaker) = &line.speaker {
+            text.push_str(speaker);
+            text.push_str(": ");
+        }
+        text.push_str(&line.text);
+        text.push('\n');
+    }
+    text
+}
+
+/// Decode `samples` into transcript lines: diarize if asked, transcribe,
+/// clean up what the model hallucinates, and label the speakers.
+pub(crate) fn transcribe_lines<F>(mut samples: Vec<f32>, opts: &Options, progress: F) -> Result<Decoded>
 where
     F: Fn(Progress) + Send + Sync + 'static,
 {
@@ -435,7 +499,7 @@ where
         .map(|(prefix, _)| prefix)
         .collect();
 
-    let mut text = String::new();
+    let mut lines = Vec::new();
     // Enrolled speakers keep their name; the rest are numbered so that
     // "Speaker 1" is the first unrecognized voice to appear, and so on.
     let mut speaker_numbers: HashMap<usize, usize> = HashMap::new();
@@ -446,7 +510,9 @@ where
     for &(segment_start, segment_end, ref raw_text) in &raw_segments {
         let segment_text =
             strip_hallucinated_prefix(raw_text, &opts.known_speakers, &context_lower, &frequent);
-        if segment_text.is_empty() {
+        // Whisper's marker for a window it heard nothing in — typically the
+        // quiet side of a call — is not something anyone said.
+        if segment_text.is_empty() || segment_text.eq_ignore_ascii_case("[BLANK_AUDIO]") {
             continue;
         }
         // Whisper occasionally gets stuck emitting the same line over and
@@ -468,31 +534,25 @@ where
                 Some(id) => {
                     speakers_seen.insert(id);
                     match diarization.names.get(&id) {
-                        Some((name, _)) => format!("{name}: "),
+                        Some((name, _)) => name.clone(),
                         None => {
                             let next = speaker_numbers.len() + 1;
                             let number = *speaker_numbers.entry(id).or_insert(next);
-                            format!("Speaker {number}: ")
+                            format!("Speaker {number}")
                         }
                     }
                 }
-                None => "Speaker ?: ".to_string(),
+                None => "Speaker ?".to_string(),
             }
         });
-        let speaker = speaker.as_deref().unwrap_or("");
-        if opts.timestamps {
-            text.push_str(&format!(
-                "[{} --> {}]  {speaker}{segment_text}\n",
-                format_timestamp(segment_start),
-                format_timestamp(segment_end),
-            ));
-        } else {
-            text.push_str(speaker);
-            text.push_str(segment_text);
-            text.push('\n');
-        }
+        lines.push(Line {
+            start: segment_start,
+            end: segment_end,
+            speaker,
+            text: segment_text.to_owned(),
+        });
     }
-    finish_transcript(text, opts, diarization, speakers_seen, speaker_numbers, incomplete)
+    Ok(Decoded { lines, diarization, speakers_seen, speaker_numbers, incomplete })
 }
 
 /// CPU threads for decoding: what the user asked for, else up to 8 cores.
