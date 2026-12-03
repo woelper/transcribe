@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use eframe::egui;
 use egui_phosphor::fill::{
-    ARROWS_CLOCKWISE, BOOK_OPEN, BROADCAST, CHECK, CLOCK_COUNTER_CLOCKWISE, COPY, DOWNLOAD_SIMPLE,
-    EAR, FLOPPY_DISK, FOLDER_OPEN, LIST_BULLETS, MICROPHONE, NOTE_PENCIL, PHONE, RECORD, STOP, TRASH,
+    ARROWS_CLOCKWISE, BOOK_OPEN, BROADCAST, CHAT, CHECK, CLOCK_COUNTER_CLOCKWISE, COPY, DOWNLOAD_SIMPLE,
+    EAR, FLOPPY_DISK, FOLDER_OPEN, LIST_BULLETS, MAGNIFYING_GLASS, MICROPHONE, NOTE_PENCIL, PHONE, RECORD, STOP, TRASH,
     SPEAKER_HIGH, USERS, WARNING,
 };
 use transcribe::auto;
-use transcribe::{calendar, callwatch};
+use transcribe::{ask, calendar, callwatch, library};
 use transcribe::device::{self, Device};
 use transcribe::diarize::SpeakerProfile;
 use transcribe::download::{
@@ -500,6 +500,38 @@ enum Filing {
     Transcribing,
 }
 
+/// Width of the Ask window.
+const ASK_WIDTH: f32 = 580.0;
+
+/// Asking questions about meetings (see `transcribe::ask`).
+#[derive(Default)]
+struct AskUi {
+    show: bool,
+    input: String,
+    /// All meetings in History, rather than the transcript in the editor.
+    all: bool,
+    turns: Vec<Turn>,
+    job: Option<Arc<Mutex<AskJob>>>,
+    /// Asked before the summary model was on disk: ask once it is.
+    pending: bool,
+}
+
+/// One question and its answer.
+struct Turn {
+    question: String,
+    answer: String,
+    sources: Vec<ask::Source>,
+    failed: bool,
+}
+
+/// An answer being worked out on a worker thread.
+#[derive(Default)]
+struct AskJob {
+    status: String,
+    partial: String,
+    result: Option<anyhow::Result<ask::Answer>>,
+}
+
 /// A finished recording at 16 kHz: one track, or a call's two.
 enum Takes {
     Mono(Vec<f32>),
@@ -645,6 +677,11 @@ struct App {
     /// Auto mode: listening for meetings on its own.
     auto: Auto,
     show_history: bool,
+    /// History search: what was typed, and the matches (path and the line
+    /// that matched) while it is not empty.
+    history_query: String,
+    history_found: Option<Vec<(PathBuf, String)>>,
+    ask: AskUi,
     /// Meetings auto mode has filed, newest first; re-read when the
     /// history window opens and whenever a new one is saved.
     history: Vec<transcripts::Saved>,
@@ -775,6 +812,9 @@ impl App {
                 ..Auto::default()
             },
             show_history: false,
+            history_query: String::new(),
+            history_found: None,
+            ask: AskUi { all: true, ..AskUi::default() },
             history: Vec::new(),
             transcripts_dir: transcripts::transcripts_dir(),
             settings,
@@ -1181,6 +1221,10 @@ impl App {
                     self.summarize_pending = false;
                     self.start_summarization();
                 }
+                if self.ask.pending && self.summary_model_path().is_some_and(|p| p.exists()) {
+                    self.ask.pending = false;
+                    self.start_ask();
+                }
                 None
             }
             Some(Err(e)) => {
@@ -1188,6 +1232,7 @@ impl App {
                 self.status = format!("error: downloading {} failed: {e:#}", download.what);
                 self.download = None;
                 self.summarize_pending = false;
+                self.ask.pending = false;
                 None
             }
             None => {
@@ -1719,6 +1764,234 @@ impl App {
         }
     }
 
+    /// Load a filed meeting into the editor.
+    fn open_saved(&mut self, path: &Path) {
+        match transcripts::read(path) {
+            Ok((meta, body)) => {
+                self.transcript = body;
+                self.transcript_saved = true;
+                self.source = None;
+                self.speaker_voices.clear();
+                self.rename_inputs.clear();
+                self.summary.clone_from(&meta.summary);
+                // Don't let the live meeting overwrite what was
+                // just opened.
+                self.auto.mirrored.clear();
+                self.status = format!("opened \"{}\"", meta.title);
+            }
+            Err(e) => self.status = format!("error: {e:#}"),
+        }
+    }
+
+    /// Ask the question typed into the Ask window, fetching the summary
+    /// model first if it is not on disk.
+    fn start_ask(&mut self) {
+        let question = self.ask.input.trim().to_owned();
+        if question.is_empty() || self.ask.job.is_some() {
+            return;
+        }
+        let Some(model) = self.summary_model_path() else { return };
+        let Some(models_dir) = self.models_dir.clone() else { return };
+        if !model.exists() {
+            if let Some(m) = summary_model_by_name(&self.summary_model) {
+                self.ask.pending = true;
+                self.start_file_download(format!("summary model {}", m.name), m.url.to_owned(), model);
+            }
+            return;
+        }
+        // Meaning search needs the embedding model; until it is here, the
+        // search is by words, which answers most questions too.
+        let embed = models_dir.join(transcribe::embed::EMBED_MODEL_FILE);
+        if !embed.exists() && self.download.is_none() {
+            self.start_file_download(
+                format!("search model ({} MB)", transcribe::embed::EMBED_MODEL_MB),
+                transcribe::embed::EMBED_MODEL_URL.to_owned(),
+                embed.clone(),
+            );
+        }
+        let mut docs = Vec::new();
+        if self.ask.all {
+            docs = library::load_dir(&self.transcripts_dir);
+        }
+        // The transcript in the editor, unless it is one of those already.
+        let editing = !self.transcript.trim().is_empty() && !self.transcript_saved;
+        if !self.ask.all || editing {
+            docs.insert(
+                0,
+                library::Document {
+                    path: None,
+                    title: "the transcript in the editor".into(),
+                    date: String::new(),
+                    summary: String::new(),
+                    text: self.transcript.clone(),
+                },
+            );
+        }
+        let history: Vec<(String, String)> = self
+            .ask
+            .turns
+            .iter()
+            .filter(|t| !t.failed)
+            .map(|t| (t.question.clone(), t.answer.clone()))
+            .collect();
+        self.ask.turns.push(Turn {
+            question: question.clone(),
+            answer: String::new(),
+            sources: Vec::new(),
+            failed: false,
+        });
+        self.ask.input.clear();
+        log::info!("asking about {} meeting(s)", docs.len());
+        let job = Arc::new(Mutex::new(AskJob { status: "searching ...".into(), ..AskJob::default() }));
+        self.ask.job = Some(job.clone());
+        let cache = self.transcripts_dir.join(transcribe::embed::CACHE_FILE);
+        let device = self.compute;
+        std::thread::spawn(move || {
+            let lock = || job.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = guarded(|| {
+                ask::ask(
+                    ask::Request {
+                        question: &question,
+                        history: &history,
+                        docs,
+                        model: &model,
+                        embed_model: embed.exists().then_some(embed.as_path()),
+                        cache: Some(cache.clone()),
+                        device,
+                    },
+                    &|progress| {
+                        let mut job = lock();
+                        match progress {
+                            ask::Progress::Reading { done, total } => {
+                                job.status = format!("reading the meetings ({done}/{total}) ...");
+                            }
+                            ask::Progress::Thinking => job.status = "thinking ...".into(),
+                            ask::Progress::Answer(text) => {
+                                job.status = "answering ...".into();
+                                job.partial = text.to_owned();
+                            }
+                        }
+                    },
+                )
+            });
+            lock().result = Some(result);
+        });
+    }
+
+    /// Collect the answer being worked out; returns its status while it is.
+    fn poll_ask(&mut self) -> Option<String> {
+        let job = self.ask.job.clone()?;
+        let mut job = job.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = self.ask.turns.last_mut()?;
+        match job.result.take() {
+            Some(Ok(answer)) => {
+                turn.answer = ask::plain(&answer.text);
+                turn.sources = answer.sources;
+                self.ask.job = None;
+                None
+            }
+            Some(Err(e)) => {
+                log::error!("asking failed: {e:#}");
+                turn.answer = format!("error: {e:#}");
+                turn.failed = true;
+                self.ask.job = None;
+                None
+            }
+            None => {
+                turn.answer = ask::plain(&job.partial);
+                Some(job.status.clone())
+            }
+        }
+    }
+
+    /// The Ask window: a conversation about the meetings.
+    fn ask_window(&mut self, ctx: &egui::Context, asking: Option<String>) {
+        let mut show = self.ask.show;
+        let mut open: Option<PathBuf> = None;
+        // Fixed size: content that fills the space it is given (the input,
+        // the scroll area) would otherwise grow the window every frame.
+        egui::Window::new("Ask")
+            .open(&mut show)
+            .default_pos([130.0, 90.0])
+            .resizable(false)
+            .min_width(ASK_WIDTH)
+            .max_width(ASK_WIDTH)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("about");
+                    ui.radio_value(&mut self.ask.all, true, "all meetings in History");
+                    ui.add_enabled_ui(!self.transcript.trim().is_empty(), |ui| {
+                        ui.radio_value(&mut self.ask.all, false, "this transcript");
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_clear = !self.ask.turns.is_empty() && self.ask.job.is_none();
+                        if ui.add_enabled(can_clear, egui::Button::new("New conversation")).clicked() {
+                            self.ask.turns.clear();
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(380.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.ask.turns.is_empty() {
+                            ui.weak(
+                                "Ask anything the meetings answer — \"When do we go live with \
+                                 Acme?\", \"What did we decide about hosting?\", \"Who promised \
+                                 to send the offer?\". Answers come from the local summary model \
+                                 and name the meetings they are from; follow-up questions \
+                                 build on the ones before.",
+                            );
+                        }
+                        for turn in &self.ask.turns {
+                            ui.label(egui::RichText::new(&turn.question).strong());
+                            if turn.failed {
+                                ui.colored_label(ui.visuals().warn_fg_color, &turn.answer);
+                            } else {
+                                ui.label(&turn.answer);
+                            }
+                            for source in &turn.sources {
+                                ui.horizontal(|ui| {
+                                    ui.weak(format!("[{}] {}", source.n, source.label))
+                                        .on_hover_text(&source.excerpt);
+                                    if let Some(path) = &source.path
+                                        && ui.small_button("Open").clicked()
+                                    {
+                                        open = Some(path.clone());
+                                    }
+                                });
+                            }
+                            ui.add_space(10.0);
+                        }
+                        if let Some(status) = &asking {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.weak(status);
+                            });
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.ask.input)
+                            .hint_text("ask about your meetings")
+                            .desired_width(ASK_WIDTH - 60.0),
+                    );
+                    let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let can_ask = self.ask.job.is_none() && !self.ask.input.trim().is_empty();
+                    if (ui.add_enabled(can_ask, egui::Button::new("Ask")).clicked() || enter) && can_ask {
+                        self.start_ask();
+                        input.request_focus();
+                    }
+                });
+            });
+        self.ask.show = show;
+        if let Some(path) = open {
+            self.open_saved(&path);
+        }
+    }
+
     /// Keep the call watch and the calendar running as the settings say,
     /// act on calls starting and ending, and carry a finished call through
     /// transcription into the history.
@@ -2079,6 +2352,7 @@ impl eframe::App for App {
         let downloading = self.poll_download();
         let enrolling = self.poll_enrollment();
         let summarizing = self.poll_summary();
+        let asking = self.poll_ask();
         let listening = self.poll_auto();
         self.poll_calls(&ui.ctx().clone());
         // A dead input device would otherwise record silence forever.
@@ -2091,6 +2365,7 @@ impl eframe::App for App {
             || downloading.is_some()
             || enrolling
             || summarizing
+            || asking.is_some()
             || listening.is_some()
             || self.recorder.is_some()
             || self.enroll_recorder.is_some();
@@ -2414,6 +2689,13 @@ impl eframe::App for App {
                     }
                 }
                 if ui
+                    .button(format!("{CHAT} Ask…"))
+                    .on_hover_text("ask questions about your meetings, answered with sources")
+                    .clicked()
+                {
+                    self.ask.show = !self.ask.show;
+                }
+                if ui
                     .button(format!("{PHONE} Calls…"))
                     .on_hover_text("notice calls and offer to record them; your calendar")
                     .clicked()
@@ -2620,7 +2902,7 @@ impl eframe::App for App {
             .default_size([540.0, 470.0])
             .show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Meetings auto mode has recorded, newest first.");
+                    ui.label("Meetings recorded and filed, newest first.");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(format!("{FOLDER_OPEN} Open folder"))
@@ -2643,10 +2925,35 @@ impl eframe::App for App {
                     );
                     return;
                 }
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.history_query)
+                        .hint_text(format!("{MAGNIFYING_GLASS} search — words that all appear"))
+                        .desired_width(f32::INFINITY),
+                );
+                if search.changed() {
+                    self.history_found = (!self.history_query.trim().is_empty()).then(|| {
+                        let docs = library::load_dir(&self.transcripts_dir);
+                        library::find(&docs, &self.history_query)
+                            .into_iter()
+                            .filter_map(|f| Some((docs[f.doc].path.clone()?, f.snippet)))
+                            .collect()
+                    });
+                }
+                if self.history_found.as_ref().is_some_and(Vec::is_empty) {
+                    ui.weak("no meeting has all of these words");
+                }
+                ui.add_space(4.0);
                 let mut open: Option<PathBuf> = None;
                 let mut delete: Option<PathBuf> = None;
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     for saved in &self.history {
+                        let snippet = match &self.history_found {
+                            None => None,
+                            Some(found) => match found.iter().find(|(p, _)| *p == saved.path) {
+                                Some((_, snippet)) => Some(snippet.clone()),
+                                None => continue,
+                            },
+                        };
                         card()
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .fill(FIELD)
@@ -2684,26 +2991,15 @@ impl eframe::App for App {
                                 if !saved.meta.summary.is_empty() {
                                     ui.label(&saved.meta.summary);
                                 }
+                                if let Some(snippet) = snippet.filter(|s| !s.is_empty()) {
+                                    ui.label(egui::RichText::new(format!("“{snippet}”")).italics());
+                                }
                             });
                         ui.add_space(6.0);
                     }
                 });
                 if let Some(path) = open {
-                    match transcripts::read(&path) {
-                        Ok((meta, body)) => {
-                            self.transcript = body;
-                            self.transcript_saved = true;
-                            self.source = None;
-                            self.speaker_voices.clear();
-                            self.rename_inputs.clear();
-                            self.summary.clone_from(&meta.summary);
-                            // Don't let the live meeting overwrite what was
-                            // just opened.
-                            self.auto.mirrored.clear();
-                            self.status = format!("opened \"{}\"", meta.title);
-                        }
-                        Err(e) => self.status = format!("error: {e:#}"),
-                    }
+                    self.open_saved(&path);
                 }
                 if let Some(path) = delete {
                     match std::fs::remove_file(&path) {
@@ -2717,6 +3013,7 @@ impl eframe::App for App {
             });
         self.show_history = show_history;
         self.calls_window(ui.ctx());
+        self.ask_window(ui.ctx(), asking);
 
         let mut show_vocabulary = self.show_vocabulary;
         self.show_discard_dialog(ui.ctx());

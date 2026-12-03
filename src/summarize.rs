@@ -111,7 +111,7 @@ const SYSTEM_PROMPT: &str = "You write up what was said in a recording, from \
 const TRUNCATION_MARKER: &str = "\n[... middle of the transcript omitted ...]\n";
 
 /// The llama backend can only be initialized once per process.
-fn backend() -> Result<&'static LlamaBackend> {
+pub(crate) fn backend() -> Result<&'static LlamaBackend> {
     static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
     if let Some(backend) = BACKEND.get() {
         return Ok(backend);
@@ -197,6 +197,40 @@ pub fn summarize(
         on_progress,
     )?;
     Ok(strip_unspoken_currency(&summary, transcript))
+}
+
+const ASK_SYSTEM_PROMPT: &str = "You answer questions about the user's recorded \
+meetings. You are given a list of the meetings and numbered excerpts from \
+their transcripts. Answer only from these; if they do not contain the answer, \
+say so plainly instead of guessing. Cite every excerpt you use by its number \
+in square brackets, like [2] or [1][3], right after the statement it supports. \
+In transcripts, \"Me\" is the user and \"Them\" the other side of a call. Be \
+concise: a few sentences or a short list. Answer in the language of the \
+question.";
+
+/// Context window for answers: room for a dozen excerpts, the meeting
+/// list and the conversation so far.
+const ASK_N_CTX: u32 = 16384;
+const ASK_MAX_OUTPUT_TOKENS: usize = 1024;
+
+/// Answer a question about meetings from `material` (the meeting list,
+/// excerpts and conversation, see [`crate::ask`]), streaming the answer.
+pub fn answer(
+    model_path: &Path,
+    material: &str,
+    device: Device,
+    on_progress: &dyn Fn(&str),
+) -> Result<String> {
+    generate(
+        model_path,
+        ASK_SYSTEM_PROMPT,
+        &|material: &str| material.to_owned(),
+        material,
+        ASK_N_CTX,
+        ASK_MAX_OUTPUT_TOKENS,
+        device,
+        on_progress,
+    )
 }
 
 /// A finished meeting's name and one-line gist, from the same model that
@@ -372,7 +406,7 @@ fn generate(
 }
 
 /// Where llama.cpp should put the model's layers.
-fn model_params(target: &Target) -> LlamaModelParams {
+pub(crate) fn model_params(target: &Target) -> LlamaModelParams {
     let params = LlamaModelParams::default();
     match target {
         // Offload every layer to Metal; a build without a GPU backend has

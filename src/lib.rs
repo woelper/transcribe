@@ -40,6 +40,7 @@ use whisper_rs::{
 };
 
 pub mod applog;
+pub mod ask;
 pub mod auto;
 pub mod calendar;
 pub mod call;
@@ -47,6 +48,8 @@ pub mod callwatch;
 pub mod device;
 pub mod diarize;
 pub mod download;
+pub mod embed;
+pub mod library;
 pub mod recorder;
 pub mod settings;
 pub mod summarize;

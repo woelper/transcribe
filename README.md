@@ -66,6 +66,8 @@ app ever closes on its own, that file says why.
   parameters but only ~3B of them run per token — so on a CPU it generates
   *faster* than the dense 9b while keeping the numbers and tradeoffs a
   decision turned on. Give it ~18 GB of RAM.
+- **Ask…** answers questions about your meetings, citing the ones the
+  answer comes from (see [Asking about your meetings](#asking-about-your-meetings)).
 - The transcript is editable in place; **Save transcript…** writes it via a
   file dialog.
 
@@ -104,7 +106,9 @@ Good morning everyone, thanks for joining the quarterly planning call.
 The title and the summary line come from whichever local model the
 **Summarize** button is set to. Without it downloaded, meetings are
 still recorded and filed — just under their date alone. **History…** lists
-everything filed, newest first, and opens any of them back into the editor.
+everything filed, newest first, and opens any of them back into the editor;
+its search field finds the meetings that mention all the words typed, with
+the line they appear in.
 
 Auto mode holds only the audio it hasn't transcribed yet, so listening all
 day costs a bounded amount of memory and writes no audio files. Speaker
@@ -250,6 +254,30 @@ device, hit **Record**, play the video/call, then **Stop** and
 To capture both sides of a call (their audio *and* your voice), create an
 *Aggregate Device* combining BlackHole and your microphone in Audio MIDI
 Setup, and record from that instead.
+
+### Asking about your meetings
+
+**Ask…** opens a conversation about what was said: "When do we go live with
+Acme?", "What did we decide about hosting?", "Who promised to send the
+offer?". It asks about every meeting in **History**, or just the transcript
+in the editor, and follow-up questions ("And who trains their staff?") build
+on the ones before.
+
+The app finds the passages that answer the question two ways — by its words
+(BM25, so names and numbers count) and by meaning (embeddings from
+[Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF),
+so "go-live" finds "launch date", in German too) — and hands the best ten to
+the summary model, which answers from those alone and cites them as `[n]`.
+Under each answer are the meetings it comes from, with an **Open** button.
+Everything runs locally: the search model is a one-time 610 MB download,
+fetched in the background the first time you ask (until then the search is
+by words only), and each meeting is embedded once, into
+`.embeddings.json` in the transcripts folder. Answers use the summary model
+picked under **Summarize**; Qwen3.5-4B gets facts and sums right where the
+2B model slips. On a CPU an answer takes about half a minute to a minute.
+
+`cargo run --release --example ask -- <transcripts dir> "question" "follow-up"`
+asks from the command line (`TRANSCRIBE_ASK_MODEL` picks the model).
 
 ## Models
 
