@@ -9,6 +9,10 @@ anyhow = "1.0.104"
 # Local date and time for naming and dating saved meetings. No default
 # features: the oldtime/serde baggage isn't needed, `clock` is.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Expands recurring meetings from the calendar (see calendar.rs), in the
+# time zones they were set up in.
+chrono-tz = "0.10"
+rrule = "0.14"
 clap = { version = "4.6.5", features = ["derive", "env"] }
 log = "0.4"
 cpal = "0.18.1"
@@ -62,6 +66,9 @@ transcribe-cpp = { version = "0.4.0", default-features = false }
 # needed to build or run; without a sound server cpal falls back to ALSA.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.1", features = ["pulseaudio"] }
+# The same client, asked directly which programs use the microphone (to
+# notice calls, see callwatch.rs).
+pulseaudio = "0.3"
 
 # Local copy of ort-sys with its binary-download build dependency switched
 # from native-tls (openssl) to rustls, keeping the build openssl-free.

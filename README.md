@@ -203,6 +203,35 @@ recorder that keeps the sides apart:
 and `cargo run --release --example record-call -- 30 models/ggml-base.bin`
 records 30 seconds of a call and transcribes it.
 
+### Noticing calls, and the calendar
+
+**Calls…** sets up two helpers for calls:
+
+- **notice calls** — when another program (Zoom, Teams, Slack, a browser
+  with Meet or Jitsi) starts using the microphone, a strip under the
+  controls offers **Record call** (both sides, if the computer's sound can
+  be recorded) and the window asks for attention. With **stop with the
+  call** on (the default), the recording stops a few seconds after the
+  program lets go of the microphone, and the call is transcribed and filed
+  in **History** under the meeting's name. Level meters, screen recorders
+  taking the computer's sound and the app itself don't count as calls.
+  Linux (PulseAudio/PipeWire) for now; macOS and Windows don't notice calls
+  yet.
+- **Calendar** — paste a private ICS link of your calendar (Google
+  Calendar: Settings → your calendar → *Secret address in iCal format*;
+  Outlook: Settings → Calendar → Shared calendars → *Publish a calendar* →
+  ICS link). It is read every 15 minutes. When a call is recorded during a
+  meeting, the meeting's title names it, and the title, attendees and their
+  companies (from their mail domains, leaving out gmail.com and the like) go
+  into the context box, so Whisper spells them right and the summary knows
+  who was there. Recurring meetings, moved or cancelled occurrences and
+  Outlook's Windows time zone names are understood. The link is a password
+  to your calendar: it is kept in `settings.json` and never logged.
+
+`cargo run --release --example calendar -- '<ICS link>'` shows what the app
+reads from a calendar, and `cargo run --release --example watch-calls -- 60`
+prints which programs use the microphone and when calls start and end.
+
 ### Recording system audio with a loopback driver (older macOS)
 
 Before macOS 14.6, macOS doesn't expose "what's playing" to apps, so

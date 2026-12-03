@@ -8,10 +8,11 @@ use std::time::Duration;
 use eframe::egui;
 use egui_phosphor::fill::{
     ARROWS_CLOCKWISE, BOOK_OPEN, BROADCAST, CHECK, CLOCK_COUNTER_CLOCKWISE, COPY, DOWNLOAD_SIMPLE,
-    EAR, FLOPPY_DISK, FOLDER_OPEN, LIST_BULLETS, MICROPHONE, NOTE_PENCIL, RECORD, STOP, TRASH,
+    EAR, FLOPPY_DISK, FOLDER_OPEN, LIST_BULLETS, MICROPHONE, NOTE_PENCIL, PHONE, RECORD, STOP, TRASH,
     SPEAKER_HIGH, USERS, WARNING,
 };
 use transcribe::auto;
+use transcribe::{calendar, callwatch};
 use transcribe::device::{self, Device};
 use transcribe::diarize::SpeakerProfile;
 use transcribe::download::{
@@ -457,6 +458,48 @@ impl Capture {
     }
 }
 
+/// Noticing calls and reading the calendar (see `transcribe::callwatch`
+/// and `transcribe::calendar`).
+#[derive(Default)]
+struct Calls {
+    watcher: Option<callwatch::Watcher>,
+    feed: Option<calendar::Feed>,
+    show: bool,
+    /// The calendar link as typed, before it is loaded.
+    url_input: String,
+    /// A call noticed and offered for recording.
+    offer: Option<Offer>,
+    /// The recording in progress follows this call: it stops when the
+    /// program lets go of the microphone.
+    following: Option<Following>,
+    /// A followed call that ended: being finished and transcribed, then
+    /// filed into the history.
+    filing: Option<(Filing, Following)>,
+}
+
+struct Offer {
+    app: String,
+    event: Option<calendar::Event>,
+}
+
+/// A call being recorded on the user's say-so.
+#[derive(Clone)]
+struct Following {
+    app: String,
+    /// The calendar's title for it, else "Zoom call".
+    title: String,
+    /// When recording started, `YYYY-MM-DD HH:MM`.
+    date: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filing {
+    /// The recording is being resampled.
+    Finishing,
+    /// It is being transcribed.
+    Transcribing,
+}
+
 /// A finished recording at 16 kHz: one track, or a call's two.
 enum Takes {
     Mono(Vec<f32>),
@@ -541,6 +584,7 @@ struct App {
     system_audio: bool,
     /// Recent levels of the computer's sound while recording a call.
     system_level_history: VecDeque<f32>,
+    calls: Calls,
     /// A stopped recording being resampled on a worker thread.
     finishing: Option<Arc<Mutex<Finishing>>>,
     diarize: bool,
@@ -686,6 +730,10 @@ impl App {
             record_call: settings.record_call && system_audio,
             system_audio,
             system_level_history: VecDeque::new(),
+            calls: Calls {
+                url_input: settings.calendar_url.clone().unwrap_or_default(),
+                ..Calls::default()
+            },
             finishing: None,
             diarize: false,
             timestamps: false,
@@ -1671,6 +1719,248 @@ impl App {
         }
     }
 
+    /// Keep the call watch and the calendar running as the settings say,
+    /// act on calls starting and ending, and carry a finished call through
+    /// transcription into the history.
+    fn poll_calls(&mut self, ctx: &egui::Context) {
+        let watch = self.settings.watch_calls && callwatch::supported() && !cfg!(test);
+        match (watch, self.calls.watcher.is_some()) {
+            (true, false) => {
+                let ctx = ctx.clone();
+                self.calls.watcher = Some(callwatch::Watcher::start(move || ctx.request_repaint()));
+            }
+            (false, true) => self.calls.watcher = None,
+            _ => {}
+        }
+        let url = self.settings.calendar_url.clone().filter(|u| !u.trim().is_empty());
+        match (url, self.calls.feed.is_some()) {
+            (Some(url), false) if !cfg!(test) => {
+                self.calls.feed = Some(calendar::Feed::start(url));
+            }
+            (None, true) => self.calls.feed = None,
+            _ => {}
+        }
+
+        let events = self.calls.watcher.as_ref().map(|w| w.take_events()).unwrap_or_default();
+        for event in events {
+            match event {
+                callwatch::CallEvent::Started { app } => {
+                    let idle = self.recorder.is_none()
+                        && !self.auto.on
+                        && self.job.is_none()
+                        && self.finishing.is_none()
+                        && self.enroll_recorder.is_none();
+                    if idle {
+                        let event = self.calls.feed.as_ref().and_then(|f| f.event_now());
+                        log::info!("call noticed: {app}");
+                        self.calls.offer = Some(Offer { app, event });
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    }
+                }
+                callwatch::CallEvent::Ended { app } => {
+                    if self.calls.offer.as_ref().is_some_and(|o| o.app == app) {
+                        self.calls.offer = None;
+                    }
+                    let followed = self.calls.following.as_ref().is_some_and(|f| f.app == app);
+                    if followed && self.recorder.is_some() && !self.settings.keep_recording_after_call {
+                        log::info!("call ended: {app}; stopping the recording");
+                        let following = self.calls.following.take().expect("checked");
+                        self.toggle_recording();
+                        self.status = format!("the {app} call ended — transcribing it ...");
+                        self.calls.filing = Some((Filing::Finishing, following));
+                    }
+                }
+            }
+        }
+        // A followed recording stopped by hand is the user's to handle.
+        if self.recorder.is_none() && self.confirm_discard.is_none() {
+            self.calls.following = None;
+        }
+
+        match self.calls.filing.clone() {
+            Some((Filing::Finishing, following)) if self.finishing.is_none() => {
+                let ready = matches!(self.source, Some(Source::Recording { .. }))
+                    && !self.source_transcribed;
+                if ready && self.job.is_none() {
+                    self.start_transcription();
+                    self.calls.filing = Some((Filing::Transcribing, following));
+                } else {
+                    // Finishing failed (or came out silent); its status says why.
+                    self.calls.filing = None;
+                }
+            }
+            Some((Filing::Transcribing, following)) if self.job.is_none() => {
+                self.calls.filing = None;
+                if self.source_transcribed {
+                    self.file_call(&following);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Put a transcribed call into the history, named after the meeting.
+    fn file_call(&mut self, following: &Following) {
+        let secs = match &self.source {
+            Some(Source::Recording { secs, .. }) => *secs,
+            _ => 0.0,
+        };
+        let meta = transcripts::Meta {
+            title: following.title.clone(),
+            date: following.date.clone(),
+            duration: transcribe::format_duration(secs),
+            summary: String::new(),
+        };
+        match transcripts::save(&self.transcripts_dir, &meta, &self.transcript) {
+            Ok(path) => {
+                log::info!("filed the call as {}", path.display());
+                self.transcript_saved = true;
+                self.status = format!("{} — filed \"{}\" in History", self.status, meta.title);
+                self.history = transcripts::list(&self.transcripts_dir);
+            }
+            Err(e) => self.status = format!("error: filing the call failed: {e:#}"),
+        }
+    }
+
+    /// Record the call that was offered: both sides if the computer's
+    /// sound can be recorded, with the meeting's title and attendees as
+    /// context.
+    fn record_offered_call(&mut self) {
+        let Some(offer) = self.calls.offer.take() else { return };
+        if let Some(event) = &offer.event {
+            let context = event.context();
+            if self.context.trim().is_empty() {
+                self.context = context;
+            } else if !self.context.contains(&context) {
+                self.context = format!("{}\n{context}", self.context.trim_end());
+            }
+        }
+        self.record_call = self.system_audio;
+        self.calls.following = Some(Following {
+            title: offer
+                .event
+                .as_ref()
+                .map_or_else(|| format!("{} call", offer.app), |e| e.title.clone()),
+            app: offer.app,
+            date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        });
+        if self.discard_would_lose().is_some() {
+            self.confirm_discard = Some(Discard::Record);
+        } else {
+            self.toggle_recording();
+        }
+    }
+
+    /// The offer to record a call that was noticed, as a strip under the
+    /// controls.
+    fn call_offer(&mut self, ui: &mut egui::Ui) {
+        let Some(offer) = &self.calls.offer else { return };
+        let what = match &offer.event {
+            Some(event) => format!(
+                "{PHONE} {} is using the microphone — \"{}\" ({})",
+                offer.app,
+                event.title,
+                event.time_range()
+            ),
+            None => format!("{PHONE} {} is using the microphone — a call?", offer.app),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(what).strong());
+            let both = if self.system_audio { " (both sides)" } else { "" };
+            if ui.add(filled_button(format!("{RECORD} Record call{both}"), RED)).clicked() {
+                self.record_offered_call();
+            }
+            if ui.button("Not now").clicked() {
+                self.calls.offer = None;
+            }
+        });
+    }
+
+    /// The Calls window: noticing calls, and the calendar link.
+    fn calls_window(&mut self, ctx: &egui::Context) {
+        let mut show = self.calls.show;
+        egui::Window::new("Calls")
+            .open(&mut show)
+            .default_width(480.0)
+            // Below the controls, where an offer to record would show.
+            .default_pos([360.0, 240.0])
+            .show(ctx, |ui| {
+                let mut changed = false;
+                ui.add_enabled_ui(callwatch::supported(), |ui| {
+                    changed |= toggle(ui, &mut self.settings.watch_calls, "notice calls").changed();
+                });
+                ui.label(if callwatch::supported() {
+                    "When another program — Zoom, Teams, a browser with Meet — starts using \
+                     the microphone, offer to record the call."
+                } else {
+                    "Noticing calls needs PulseAudio or PipeWire; it is not supported on \
+                     this system yet."
+                });
+                if let Some(error) = self.calls.watcher.as_ref().and_then(|w| w.error()) {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("{WARNING} {error}"));
+                } else if let Some(watcher) = &self.calls.watcher {
+                    let active = watcher.active();
+                    if !active.is_empty() {
+                        ui.weak(format!("in a call now: {}", active.join(", ")));
+                    }
+                }
+                ui.add_space(6.0);
+                let mut stop = !self.settings.keep_recording_after_call;
+                if toggle(ui, &mut stop, "stop with the call").changed() {
+                    self.settings.keep_recording_after_call = !stop;
+                    changed = true;
+                }
+                ui.label(
+                    "When the call program lets go of the microphone, stop recording, \
+                     transcribe the call and file it in History under the meeting's name.",
+                );
+                ui.separator();
+                ui.label(egui::RichText::new("Calendar").strong());
+                ui.label(
+                    "A private ICS link to your calendar names the calls you record and puts \
+                     the attendees' names and companies into the context, so they are \
+                     spelled right. Google Calendar: Settings → your calendar → \"Secret \
+                     address in iCal format\". Outlook: Settings → Calendar → Shared \
+                     calendars → Publish a calendar → ICS link.",
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.calls.url_input)
+                            .password(true)
+                            .hint_text("https://…/basic.ics")
+                            .desired_width(300.0),
+                    );
+                    let url = self.calls.url_input.trim().to_owned();
+                    let saved = self.settings.calendar_url.clone().unwrap_or_default();
+                    if ui.add_enabled(!url.is_empty(), egui::Button::new("Load")).clicked() {
+                        if url == saved {
+                            if let Some(feed) = &self.calls.feed {
+                                feed.refresh();
+                            }
+                        } else {
+                            self.settings.calendar_url = Some(url);
+                            self.calls.feed = None;
+                            changed = true;
+                        }
+                    }
+                    if !saved.is_empty() && ui.button("Remove").clicked() {
+                        self.settings.calendar_url = None;
+                        self.calls.url_input.clear();
+                        changed = true;
+                    }
+                });
+                if let Some(feed) = &self.calls.feed {
+                    ui.weak(feed.status());
+                }
+                if changed && let Err(e) = settings::save(&self.settings_path, &self.settings) {
+                    log::error!("could not save settings: {e:#}");
+                }
+            });
+        self.calls.show = show;
+    }
+
     /// Open the input for a manual recording: the chosen microphone, plus
     /// the computer's sound when recording a call.
     fn start_capture(&self) -> anyhow::Result<Capture> {
@@ -1688,6 +1978,13 @@ impl App {
             }
             None => match self.start_capture() {
                 Ok(recorder) => {
+                    // The meeting on now, if the calendar knows it: its title
+                    // and attendees are what the context box is for.
+                    if self.context.trim().is_empty()
+                        && let Some(event) = self.calls.feed.as_ref().and_then(|f| f.event_now())
+                    {
+                        self.context = event.context();
+                    }
                     log::info!(
                         "recording from {:?}{}",
                         self.device,
@@ -1783,6 +2080,7 @@ impl eframe::App for App {
         let enrolling = self.poll_enrollment();
         let summarizing = self.poll_summary();
         let listening = self.poll_auto();
+        self.poll_calls(&ui.ctx().clone());
         // A dead input device would otherwise record silence forever.
         if let Some(error) = self.recorder.as_ref().and_then(|r| r.error()) {
             self.recorder = None;
@@ -2023,6 +2321,7 @@ impl eframe::App for App {
                     }
                 };
             });
+            self.call_offer(ui);
             let prompt_supported = self.prompt_supported();
             let no_prompt_reason = format!(
                 "{} takes no prompt, so vocabulary and context are ignored — \
@@ -2113,6 +2412,13 @@ impl eframe::App for App {
                     if self.show_history {
                         self.history = transcripts::list(&self.transcripts_dir);
                     }
+                }
+                if ui
+                    .button(format!("{PHONE} Calls…"))
+                    .on_hover_text("notice calls and offer to record them; your calendar")
+                    .clicked()
+                {
+                    self.calls.show = !self.calls.show;
                 }
                 if !self.speaker_voices.is_empty()
                     && ui
@@ -2410,6 +2716,7 @@ impl eframe::App for App {
                 }
             });
         self.show_history = show_history;
+        self.calls_window(ui.ctx());
 
         let mut show_vocabulary = self.show_vocabulary;
         self.show_discard_dialog(ui.ctx());
@@ -2948,6 +3255,41 @@ mod tests {
             });
         harness.run();
         harness.snapshot("transcribe-gui-call");
+    }
+
+    /// A call noticed: the offer to record it under the controls, and the
+    /// Calls window with the calendar.
+    #[test]
+    #[ignore]
+    fn ui_screenshot_call_offer() {
+        use chrono::TimeZone;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(860.0, 640.0))
+            .with_theme(egui::Theme::Light)
+            .build_eframe(|cc| {
+                super::setup_theme(&cc.egui_ctx);
+                let mut app = super::App::new();
+                app.models_dir = Some(fixture_models_dir());
+                app.model = super::DEFAULT_MODEL.to_owned();
+                app.summary_model = super::DEFAULT_SUMMARY_MODEL.to_owned();
+                app.download = None;
+                app.system_audio = true;
+                app.calls.offer = Some(super::Offer {
+                    app: "Zoom".into(),
+                    event: Some(transcribe::calendar::Event {
+                        title: "Rollout plan".into(),
+                        start: chrono::Local.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap().into(),
+                        end: chrono::Local.with_ymd_and_hms(2026, 12, 3, 10, 30, 0).unwrap().into(),
+                        people: Vec::new(),
+                    }),
+                });
+                app.settings.watch_calls = true;
+                app.calls.url_input = "https://calendar.example/private.ics".into();
+                app.calls.show = true;
+                app
+            });
+        harness.run();
+        harness.snapshot("transcribe-gui-call-offer");
     }
 
     /// A macOS-style title bar (traffic lights, centered title) on the

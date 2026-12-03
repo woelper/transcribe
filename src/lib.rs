@@ -41,7 +41,9 @@ use whisper_rs::{
 
 pub mod applog;
 pub mod auto;
+pub mod calendar;
 pub mod call;
+pub mod callwatch;
 pub mod device;
 pub mod diarize;
 pub mod download;

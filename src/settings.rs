@@ -27,6 +27,14 @@ pub struct Settings {
     pub device: Option<String>,
     /// Record the computer's sound next to the microphone (a call).
     pub record_call: bool,
+    /// Offer to record when another program starts using the microphone.
+    pub watch_calls: bool,
+    /// Keep recording when the program of a call that was offered and
+    /// accepted lets go of the microphone (normally the recording stops
+    /// there, and the call is transcribed and filed).
+    pub keep_recording_after_call: bool,
+    /// Private ICS link of the user's calendar (a secret: never logged).
+    pub calendar_url: Option<String>,
 }
 
 /// Locate the settings file the same way as [`crate::speakers_path`].
@@ -93,6 +101,9 @@ mod tests {
             summary_model: Some("qwen3.5-35b-a3b".into()),
             device: Some("gpu:0".into()),
             record_call: true,
+            watch_calls: true,
+            keep_recording_after_call: false,
+            calendar_url: Some("https://calendar.example/private.ics".into()),
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);
