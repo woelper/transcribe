@@ -54,6 +54,23 @@ whisper-rs = { version = "0.16.0", features = ["metal"] }
 llama-cpp-2 = { version = "0.1.161", features = ["metal"] }
 # ggml runtime for non-Whisper speech models (NVIDIA Parakeet)
 transcribe-cpp = { version = "0.6.0", features = ["metal"] }
+# CoreAudio process list for noticing calls (see callwatch.rs); already in
+# the dependency tree via cpal/coreaudio-rs.
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# WASAPI capture session enumeration for noticing calls (see callwatch.rs);
+# already in the dependency tree via cpal.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = "0.16.0"

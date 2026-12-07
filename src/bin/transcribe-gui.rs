@@ -2168,8 +2168,8 @@ impl App {
                     "When another program — Zoom, Teams, a browser with Meet — starts using \
                      the microphone, offer to record the call."
                 } else {
-                    "Noticing calls needs PulseAudio or PipeWire; it is not supported on \
-                     this system yet."
+                    "Noticing calls needs PulseAudio or PipeWire on Linux, or macOS 14.2 \
+                     and later; it is not available on this system."
                 });
                 if let Some(error) = self.calls.watcher.as_ref().and_then(|w| w.error()) {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("{WARNING} {error}"));

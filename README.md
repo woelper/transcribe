@@ -223,8 +223,8 @@ records 30 seconds of a call and transcribes it.
   program lets go of the microphone, and the call is transcribed and filed
   in **History** under the meeting's name. Level meters, screen recorders
   taking the computer's sound and the app itself don't count as calls.
-  Linux (PulseAudio/PipeWire) for now; macOS and Windows don't notice calls
-  yet.
+  Works on Linux (PulseAudio/PipeWire), macOS 14.2+ (CoreAudio), and
+  Windows (WASAPI).
 - **Calendar** — paste a private ICS link of your calendar (Google
   Calendar: Settings → your calendar → *Secret address in iCal format*;
   Outlook: Settings → Calendar → Shared calendars → *Publish a calendar* →

@@ -4583,9 +4583,12 @@ dependencies = [
  "egui-phosphor",
  "egui_kittest",
  "image",
+ "libc",
  "llama-cpp-2",
  "log",
  "ndarray",
+ "objc2-core-audio",
+ "objc2-core-foundation",
  "ort",
  "pulseaudio",
  "pyannote-rs",
@@ -4598,6 +4601,7 @@ dependencies = [
  "transcribe-cpp",
  "ureq",
  "whisper-rs",
+ "windows",
 ]
 
 [[package]]
