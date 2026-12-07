@@ -11,10 +11,8 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
-use llama_cpp_2::TokenToStringError;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
+use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
-use llama_cpp_2::token::LlamaToken;
 
 /// Model context window: room for roughly two hours of meeting transcript
 /// (an hour is 10–15k tokens). Qwen3.5's hybrid attention keeps the KV
@@ -118,19 +116,6 @@ pub(crate) fn backend() -> Result<&'static LlamaBackend> {
     }
     let backend = LlamaBackend::init().map_err(|e| anyhow!("llama init failed: {e}"))?;
     Ok(BACKEND.get_or_init(|| backend))
-}
-
-/// A token's raw text bytes (special tokens render as nothing).
-fn token_bytes(model: &LlamaModel, token: LlamaToken) -> Result<Vec<u8>> {
-    match model.token_to_piece_bytes(token, 32, false, None) {
-        Err(TokenToStringError::InsufficientBufferSpace(i)) => Ok(model.token_to_piece_bytes(
-            token,
-            usize::try_from(-i).expect("needed buffer size is positive"),
-            false,
-            None,
-        )?),
-        result => Ok(result?),
-    }
 }
 
 /// Largest index `<= at` that sits on a char boundary of `s`.
@@ -480,7 +465,7 @@ fn generate_on(
             .apply_chat_template(&template, &messages, true)
             .map_err(|e| anyhow!("applying the chat template failed: {e}"))?
             + skip_thinking;
-        let tokens = model.str_to_token(&prompt, AddBos::Always)?;
+        let tokens = model.vocab().tokenize(prompt.as_bytes(), true, true);
         if tokens.len() <= budget {
             break tokens;
         }
@@ -518,14 +503,15 @@ fn generate_on(
         LlamaSampler::dist(42),
     ]);
     // Bytes, not a String: a multi-byte char can span two tokens.
+    let vocab = model.vocab();
     let mut out: Vec<u8> = Vec::new();
     for _ in 0..max_output {
         let token = sampler.sample(&ctx, batch.n_tokens() - 1);
         sampler.accept(token);
-        if model.is_eog_token(token) {
+        if vocab.is_eog(token) {
             break;
         }
-        out.extend(token_bytes(&model, token)?);
+        vocab.token_to_piece_into(token, &mut out, false, None);
         on_progress(&String::from_utf8_lossy(&out));
         batch.clear();
         batch.add(token, pos, &[0], true)?;

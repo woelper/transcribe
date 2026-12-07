@@ -154,9 +154,9 @@ fn progress_bar(fraction: f32) -> egui::ProgressBar {
 
 /// Layout of the model picker's rows: name and size on the left, three
 /// rating bars on the right.
-const MODEL_ROW_WIDTH: f32 = 366.0;
+const MODEL_ROW_WIDTH: f32 = 380.0;
 const MODEL_ROW_HEIGHT: f32 = 32.0;
-const MODEL_BARS_LEFT: f32 = 204.0;
+const MODEL_BARS_LEFT: f32 = 218.0;
 const MODEL_BAR_WIDTH: f32 = 42.0;
 const MODEL_BAR_GAP: f32 = 12.0;
 

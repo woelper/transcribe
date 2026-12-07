@@ -51,14 +51,14 @@ cuda = ["whisper-rs/cuda", "llama-cpp-2/cuda", "transcribe-cpp/cuda"]
 # features above is given.
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["metal"] }
-llama-cpp-2 = { version = "0.1.154", features = ["metal"] }
+llama-cpp-2 = { version = "0.1.161", features = ["metal"] }
 # ggml runtime for non-Whisper speech models (NVIDIA Parakeet)
-transcribe-cpp = { version = "0.4.0", features = ["metal"] }
+transcribe-cpp = { version = "0.6.0", features = ["metal"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = "0.16.0"
-llama-cpp-2 = "0.1.154"
-transcribe-cpp = { version = "0.4.0", default-features = false }
+llama-cpp-2 = "0.1.161"
+transcribe-cpp = { version = "0.6.0", default-features = false }
 
 # Talk to PulseAudio (and PipeWire, through pipewire-pulse) directly: its
 # monitor sources carry what the computer plays, so a call's other side can

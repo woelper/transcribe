@@ -221,6 +221,10 @@ pub struct Options {
     /// Where the speech model runs. [`device::Device::Auto`] by default:
     /// a GPU when the build has a backend for one, else the CPU.
     pub device: device::Device,
+    /// Keep filler words and false starts when the model offers a choice
+    /// between clean and verbatim transcripts (Cohere Transcribe 2).
+    /// Off by default (clean transcript).
+    pub verbatim: bool,
 }
 
 impl Default for Options {
@@ -238,6 +242,7 @@ impl Default for Options {
             context: String::new(),
             vad_model: None,
             device: device::Device::Auto,
+            verbatim: false,
         }
     }
 }
@@ -770,7 +775,11 @@ fn load_gguf(opts: &Options) -> Result<Gguf> {
                 "rocm" => Backend::Rocm,
                 _ => Backend::Auto,
             };
-            let options = ModelOptions { backend, device: Some(gpu.handle.clone()) };
+            let options = ModelOptions {
+                backend,
+                device: Some(gpu.handle.clone()),
+                ..ModelOptions::default()
+            };
             match Model::load_with(&opts.model, &options) {
                 Ok(model) => {
                     // Re-read rather than trust the list: other processes
@@ -860,18 +869,24 @@ fn run_transcribe_cpp_with<F>(
 where
     F: Fn(Progress) + Send + Sync + 'static,
 {
-    use transcribe_cpp::{RunOptions, SessionOptions, TimestampKind};
+    use transcribe_cpp::{Feature, RunOptions, SessionOptions, TimestampKind, TranscriptStyle};
     let audio_secs = samples.len() as f64 / WHISPER_SAMPLE_RATE as f64;
     let threads = thread_count(opts);
     let word_timed = matches!(
         model.capabilities()?.max_timestamp_kind,
         TimestampKind::Word | TimestampKind::Token
     );
+    let transcript_style = if model.supports(Feature::TranscriptStyle) {
+        if opts.verbatim { TranscriptStyle::Verbatim } else { TranscriptStyle::Clean }
+    } else {
+        TranscriptStyle::Default
+    };
     let mut session =
         model.session_with(&SessionOptions { n_threads: threads, ..SessionOptions::default() })?;
     let run = RunOptions {
         timestamps: if word_timed { TimestampKind::Word } else { TimestampKind::None },
         language: (opts.language != "auto").then(|| opts.language.clone()),
+        transcript_style,
         ..RunOptions::default()
     };
     let to_ms = |sample: usize| (sample as i64) * 1000 / WHISPER_SAMPLE_RATE as i64;

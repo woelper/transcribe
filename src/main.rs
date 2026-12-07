@@ -70,6 +70,10 @@ struct Args {
     #[arg(short, long)]
     timestamps: bool,
 
+    /// Keep filler words and false starts (models with clean/verbatim mode, e.g. Cohere Transcribe 2)
+    #[arg(long)]
+    verbatim: bool,
+
     /// Translate the transcript to English
     #[arg(long)]
     translate: bool,
@@ -196,6 +200,7 @@ fn main() -> Result<()> {
         context: vocabulary,
         vad_model,
         device: args.device,
+        verbatim: args.verbatim,
         diarize: args.diarize.then_some(DiarizeModels {
             segmentation_model: args.segmentation_model,
             embedding_model: args.embedding_model,

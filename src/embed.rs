@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::model::LlamaModel;
 use serde::{Deserialize, Serialize};
 
 use crate::device::{self, Device, Target};
@@ -75,12 +75,13 @@ impl Embedder {
             .model
             .new_context(backend, params)
             .context("failed to create the embedding context")?;
+        let vocab = self.model.vocab();
         let mut out = Vec::with_capacity(texts.len());
         let mut batch = LlamaBatch::new(MAX_TOKENS + 16, 1);
         for (i, text) in texts.iter().enumerate() {
             // With the end-of-text token the GGUF asks for: the last token's
             // state is the embedding.
-            let mut tokens = self.model.str_to_token(text, AddBos::Always)?;
+            let mut tokens = vocab.tokenize(text.as_bytes(), true, true);
             if tokens.len() > MAX_TOKENS {
                 let last = *tokens.last().expect("not empty");
                 tokens.truncate(MAX_TOKENS - 1);

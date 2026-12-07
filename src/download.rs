@@ -44,10 +44,11 @@ macro_rules! standard_model {
 /// slightly more accurate but English-only, and the small ones trade
 /// accuracy for speed and disk space. The `.gguf` entries run on
 /// transcribe.cpp and take no vocabulary/context prompt: parakeet-ultra
-/// (Moondream's tuning of NVIDIA's Parakeet v3) is more accurate than any
-/// Whisper on English and an order of magnitude faster, for 25 European
-/// languages; Alibaba's Qwen3-ASR covers 52
-/// languages and is by far the most robust to background noise.
+/// (Moondream's tuning of NVIDIA's Parakeet v3) is fast and accurate across
+/// 25 European languages; Cohere Transcribe 2 (2B and 450M Nano) is the most
+/// accurate on its 14 languages (including English and German) with 10 ms
+/// word timestamps; Alibaba's Qwen3-ASR covers 52 languages and is by far
+/// the most robust to background noise.
 pub const SPEECH_MODELS: &[SpeechModel] = &[
     standard_model!("tiny", 75, 0.2, 1.0),
     standard_model!("base", 142, 0.3, 0.95),
@@ -68,11 +69,30 @@ pub const SPEECH_MODELS: &[SpeechModel] = &[
         name: "parakeet-ultra",
         mb: 706,
         accuracy: 0.95,
-        speed: 1.0,
+        speed: 0.95,
         note: "25 EU langs, no prompt",
         file: "parakeet-ultra-Q8_0.gguf",
         url: "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/main/parakeet-ultra-Q8_0.gguf",
-    },    SpeechModel {
+    },
+    SpeechModel {
+        name: "cohere-transcribe-2",
+        mb: 2352,
+        accuracy: 1.0,
+        speed: 0.7,
+        note: "14 languages, no prompt",
+        file: "cohere-transcribe-2.0-Q8_0.gguf",
+        url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q8_0.gguf",
+    },
+    SpeechModel {
+        name: "cohere-transcribe-2-nano",
+        mb: 528,
+        accuracy: 0.95,
+        speed: 1.0,
+        note: "14 languages, no prompt",
+        file: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf",
+    },
+    SpeechModel {
         name: "qwen3-asr-1.7b",
         mb: 2084,
         accuracy: 0.9,

@@ -8,7 +8,8 @@
 
 Local, offline speech-to-text for meetings and recordings. Runs OpenAI's
 Whisper via [whisper.cpp](https://github.com/ggerganov/whisper.cpp), and
-NVIDIA's Parakeet and Alibaba's Qwen3-ASR via [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp),
+NVIDIA's Parakeet, Cohere's Transcribe 2, and Alibaba's Qwen3-ASR via
+[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp),
 Metal-accelerated, with speaker detection, voice enrollment (so speakers get
 real names), and local transcript summaries. Nothing leaves your machine.
 
@@ -38,9 +39,12 @@ app ever closes on its own, that file says why.
   faster and slightly more accurate but English-only. **parakeet-tdt-0.6b-v3**
   is more accurate than any Whisper on English and an order of magnitude
   faster, at a third of the size, but covers 25 European languages only.
+  **cohere-transcribe-2** (and the smaller **cohere-transcribe-2-nano**)
+  leads on its 14 languages (including English and German) with 10 ms word
+  timestamps.
   **qwen3-asr-1.7b** covers 52 languages and is by far the most robust to
-  background noise. Neither takes the vocabulary/context prompt (see
-  [Models](#models)).
+  background noise. None of the transcribe.cpp models take the
+  vocabulary/context prompt (see [Models](#models)).
 - Silence and background noise are skipped with a voice-activity model
   (Silero, fetched on first use), so Whisper no longer invents sentences for
   the quiet parts of long recordings.
@@ -287,6 +291,8 @@ asks from the command line (`TRANSCRIBE_ASK_MODEL` picks the model).
 | large-v3 | whisper.cpp | 99 | 2.9 GB | 7.4% | most accurate Whisper, slowest |
 | distil-large-v3.5 | whisper.cpp | English | 1.5 GB | ≈ large-v3 | ~5x faster than large-v3 |
 | parakeet-tdt-0.6b-v3 | transcribe.cpp | 25 European | 705 MB | 6.3% | ~20x faster than large-v3, no prompt, no translation |
+| cohere-transcribe-2 | transcribe.cpp | 14 (incl. EN, DE) | 2.4 GB | 4.4% | highest accuracy on EN/DE, 10 ms word timestamps, no prompt |
+| cohere-transcribe-2-nano | transcribe.cpp | 14 (incl. EN, DE) | 528 MB | ~5.0% | fastest & smallest high-accuracy model, 10 ms word timestamps, no prompt |
 | qwen3-asr-1.7b | transcribe.cpp | 52 | 2.1 GB | ≈ large-v3, far better in noise | no prompt, no translation, segments timed by the VAD |
 | qwen3-asr-0.6b | transcribe.cpp | 52 | 811 MB | slightly worse | small; same limits as 1.7b |
 | tiny … medium | whisper.cpp | 99 | 75 MB – 1.5 GB | worse | quick drafts |
@@ -310,6 +316,7 @@ timestamps and speaker labels work as usual, at that granularity.
 ```sh
 ./download-model.sh                # fetches ggml-large-v3-turbo (~1.6 GB) into models/
 ./download-model.sh parakeet       # optional: Parakeet-TDT-0.6B-v3 (~705 MB)
+./download-model.sh cohere         # optional: Cohere Transcribe 2 (~2.4 GB) or cohere-nano (~528 MB)
 ./download-model.sh qwen3-asr      # optional: Qwen3-ASR-1.7B (~2.1 GB)
 ./download-diarization-models.sh   # optional: speaker-detection models (~35 MB)
 cargo build --release
