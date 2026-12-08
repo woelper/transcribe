@@ -56,6 +56,10 @@ jobs:
         with:
           app-path: target/release/bundle/osx/Transcribe.app
           entitlements: .github/transcribe.entitlements
+          # Only slashworks' Developer ID (Christian Grupp, A343865K7C) may
+          # sign transcribe. Forks keep signing ad hoc.
+          require-sha1: ${{ github.repository == 'woelper/transcribe' && 'A8:59:86:63:15:39:DE:63:03:DE:76:A3:62:8C:29:68:BB:0E:DF:9B' || '' }}
+          require-team: ${{ github.repository == 'woelper/transcribe' && 'A343865K7C' || '' }}
           certificate-p12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           team-id: ${{ secrets.MACOS_TEAM_ID }}

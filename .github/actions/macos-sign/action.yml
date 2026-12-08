@@ -34,6 +34,17 @@ inputs:
       (TEAMID)". Left empty, the one Developer ID in the keychain is used,
       which is what a repository with one certificate wants.
     default: ""
+  require-sha1:
+    description: >
+      SHA-1 fingerprint (hex, colons optional) the signing certificate must
+      have. Set, the job fails instead of signing when the certificate is
+      missing or is any other one, and it signs with exactly that
+      certificate. Leave empty in forks.
+    default: ""
+  require-team:
+    description: >
+      Team identifier the signed app must carry; checked after signing.
+    default: ""
   notarize:
     description: Submit to Apple and staple the ticket. "false" signs only.
     default: "true"
@@ -78,9 +89,16 @@ runs:
         API_KEY_P8: ${{ inputs.api-key-p8}}
         API_KEY_ID: ${{ inputs.api-key-id }}
         API_ISSUER_ID: ${{ inputs.api-issuer-id }}
+        REQUIRE_SHA1: ${{ inputs.require-sha1 }}
+        REQUIRE_TEAM: ${{ inputs.require-team }}
       run: |
         set -euo pipefail
 
+        REQUIRE_SHA1="$(printf '%s' "$REQUIRE_SHA1" | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+        if [ -z "${CERT_P12}" ] && [ -n "$REQUIRE_SHA1" ]; then
+          echo "::error::no signing certificate configured, but this repository must sign with $REQUIRE_SHA1"
+          exit 1
+        fi
         if [ -z "${CERT_P12}" ]; then
           echo "::notice::no signing certificate configured — leaving the app ad-hoc signed"
           codesign --force --sign - "$APP_PATH" 2>/dev/null || true
@@ -112,6 +130,16 @@ runs:
           -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
         security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
 
+        if [ -n "$REQUIRE_SHA1" ]; then
+          # Sign by fingerprint, and only if the imported certificate is that
+          # one: a wrong secret must fail the build, never sign it.
+          if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -q " $REQUIRE_SHA1 "; then
+            echo "::error::the signing certificate is not the required one ($REQUIRE_SHA1)"
+            security find-identity -v -p codesigning "$KEYCHAIN" || true
+            exit 1
+          fi
+          IDENTITY="$REQUIRE_SHA1"
+        fi
         if [ -z "$IDENTITY" ]; then
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
             | grep "Developer ID Application" | head -1 \
@@ -147,6 +175,14 @@ runs:
           ${ENTITLEMENT_ARGS[@]+"${ENTITLEMENT_ARGS[@]}"} \
           --keychain "$KEYCHAIN" --sign "$IDENTITY" "$APP_PATH"
         codesign --verify --strict --verbose=2 "$APP_PATH"
+        codesign --display --verbose=2 "$APP_PATH" 2>&1 | grep -E "^(Authority|TeamIdentifier)=" || true
+        if [ -n "$REQUIRE_TEAM" ]; then
+          TEAM="$(codesign --display --verbose=2 "$APP_PATH" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+          if [ "$TEAM" != "$REQUIRE_TEAM" ]; then
+            echo "::error::signed with team '$TEAM', must be '$REQUIRE_TEAM'"
+            exit 1
+          fi
+        fi
         # Printed so a missing capability is visible here rather than as a
         # feature that does nothing on a user's machine.
         codesign --display --entitlements - --xml "$APP_PATH" 2>/dev/null | head -20 || true
