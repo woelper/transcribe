@@ -99,8 +99,19 @@ fn extract_tgz(buf: &[u8], output: &Path) {
 #[cfg(feature = "copy-dylibs")]
 fn copy_libraries(lib_dir: &Path, out_dir: &Path) {
 	// get the target directory - we need to place the dlls next to the executable so they can be properly loaded by windows
-	let out_dir = out_dir.ancestors().nth(3).unwrap();
+	// OUT_DIR is <profile>/build/<pkg>-<hash>/out up to cargo 1.99 and
+	// <profile>/build/<pkg>/<hash>/out from 1.100 on, so find the `build`
+	// directory instead of counting levels. (Patched here, not upstream.)
+	let out_dir = out_dir
+		.ancestors()
+		.find(|p| p.file_name().is_some_and(|n| n == "build"))
+		.and_then(Path::parent)
+		.unwrap_or_else(|| out_dir.ancestors().nth(3).unwrap());
 	for out_dir in [out_dir.to_path_buf(), out_dir.join("examples"), out_dir.join("deps")] {
+		// cargo no longer creates every one of these up front
+		if !out_dir.is_dir() {
+			continue;
+		}
 		#[cfg(windows)]
 		let mut copy_fallback = false;
 		#[cfg(not(windows))]
