@@ -1,0 +1,2 @@
+Only ggml/cmake/common.cmake (from transcribe-cpp-sys 0.6.0), which llama.cpp
+includes for its compile flags. ggml itself comes from transcribe-cpp, see build.rs.

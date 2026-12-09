@@ -91,6 +91,10 @@ pulseaudio = "0.3"
 # from native-tls (openssl) to rustls, keeping the build openssl-free.
 [patch.crates-io]
 ort-sys = { path = "vendor/ort-sys" }
+# Local copy of llama-cpp-sys-2 without its own ggml: it builds llama.cpp
+# against the ggml transcribe-cpp installs, so the summary model runs on the
+# ggml it was compiled for (see the end of its build.rs).
+llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2" }
 
 # min-sized-rust: https://github.com/johnthagen/min-sized-rust
 [profile.release]
