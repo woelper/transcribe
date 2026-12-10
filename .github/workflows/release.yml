@@ -40,6 +40,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Linux and Windows: build ggml for a portable x86-64 floor (AVX2,
+      # FMA, F16C: Haswell / Zen 1 and later), not for the runner's CPU.
+      # GGML_NATIVE would compile in the runner's AVX-512, and 0.11.1 then
+      # died at startup on PCs without it. whisper-rs-sys takes GGML_* from
+      # the environment, transcribe-cpp-sys TRANSCRIBE_CMAKE_ARGS; llama.cpp
+      # uses transcribe-cpp's ggml. macOS has its own floor in the crates.
+      - name: Portable CPU floor (Linux, Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          flags="GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON GGML_BMI2=ON GGML_AVX_VNNI=OFF GGML_AVX512=OFF GGML_AVX512_VBMI=OFF GGML_AVX512_VNNI=OFF GGML_AVX512_BF16=OFF"
+          args=""
+          for f in $flags; do
+            echo "$f" >> "$GITHUB_ENV"
+            args="$args -D$f"
+          done
+          echo "TRANSCRIBE_CMAKE_ARGS=${args# }" >> "$GITHUB_ENV"
+
       - name: Build
         run: cargo build --release --locked
 
