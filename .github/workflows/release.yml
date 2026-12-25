@@ -20,7 +20,9 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-          - os: ubuntu-latest
+          # Not ubuntu-latest: the package needs at least the glibc it was
+          # built with, and 0.11.1 asked for 2.43.
+          - os: ubuntu-22.04
             target: linux-x86_64
           - os: windows-latest
             target: windows-x86_64
@@ -38,7 +40,11 @@ jobs:
             libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libgtk-3-dev libssl-dev
 
+      # Keyed by image: build scripts cached on a newer Ubuntu don't run on
+      # an older one.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
 
       # Linux and Windows: build ggml for a portable x86-64 floor (AVX2,
       # FMA, F16C: Haswell / Zen 1 and later), not for the runner's CPU.
@@ -99,6 +105,13 @@ jobs:
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
+          need=$(objdump -T target/release/transcribe-gui \
+            | grep -oP 'GLIBC_\K[0-9.]+' | sort -Vu | tail -1)
+          echo "needs glibc $need"
+          if [ "$(printf '%s\n' "$need" 2.35 | sort -V | tail -1)" != 2.35 ]; then
+            echo "::error::needs glibc $need, newer than Ubuntu 22.04's 2.35"
+            exit 1
+          fi
           mkdir -p dist/transcribe
           cp target/release/transcribe-gui dist/transcribe/
           cp assets/linux/transcribe.desktop install-linux.sh dist/transcribe/
